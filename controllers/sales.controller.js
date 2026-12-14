@@ -108,11 +108,26 @@ export const createSale = async (req, res) => {
     }
 
     if (paymentMethod !== 'Credit') {
+      const cashCode = process.env.ACCOUNT_CASH_CODE || '1001';
+      const revenueCode = process.env.ACCOUNT_REVENUE_CODE || '4107';
+      const cogsCode = process.env.ACCOUNT_COGS_CODE || '5107';
+      const inventoryCode = process.env.ACCOUNT_INVENTORY_CODE || '1301';
+
       // 🔥 Dynamic Account Fetching by Codes (COA se direct uthayega)
-      const cashAccount = await Account.findOne({ code: process.env.ACCOUNT_CASH_CODE || '1001' }).session(session);
-      const revenueAccount = await Account.findOne({ code: process.env.ACCOUNT_REVENUE_CODE || '4107' }).session(session);
-      const cogsAccount = await Account.findOne({ code: process.env.ACCOUNT_COGS_CODE || '5107' }).session(session);
-      const inventoryAccount = await Account.findOne({ code: process.env.ACCOUNT_INVENTORY_CODE || '1301' }).session(session);
+      const cashAccount = await Account.findOne({ code: cashCode }).session(session);
+      const revenueAccount = await Account.findOne({ code: revenueCode }).session(session);
+      const cogsAccount = await Account.findOne({ code: cogsCode }).session(session);
+      const inventoryAccount = await Account.findOne({ code: inventoryCode }).session(session);
+
+      console.log("--- COA ACCOUNT LOOKUP DEBUG ---", {
+        expectedCodes: { cashCode, revenueCode, cogsCode, inventoryCode },
+        found: {
+          cashAccount: cashAccount ? { id: cashAccount._id, code: cashAccount.code, name: cashAccount.name } : null,
+          revenueAccount: revenueAccount ? { id: revenueAccount._id, code: revenueAccount.code, name: revenueAccount.name } : null,
+          cogsAccount: cogsAccount ? { id: cogsAccount._id, code: cogsAccount.code, name: cogsAccount.name } : null,
+          inventoryAccount: inventoryAccount ? { id: inventoryAccount._id, code: inventoryAccount.code, name: inventoryAccount.name } : null,
+        }
+      });
 
       if (!cashAccount || !revenueAccount || !cogsAccount || !inventoryAccount) {
         throw new Error("Essential accounting accounts (Cash, Revenue, COGS, Inventory) are missing in Chart of Accounts!");
