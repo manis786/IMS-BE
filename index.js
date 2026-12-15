@@ -17,6 +17,7 @@ import reportsRoutes from './routes/reports.routes.js';
 import paymentRoutes from './routes/payments.routes.js'
 import voucherRoutes from './routes/voucher.routes.js';
 import expensesRoutes from './routes/expenses.routes.js';
+import operationsReportsRoutes from './routes/operationsReports.routes.js';
 
 const app = express()
 
@@ -41,7 +42,7 @@ app.use('/api/reports', reportsRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/vouchers', voucherRoutes);
 app.use('/api/expenses', expensesRoutes);
-
+app.use('/api/operations-reports', operationsReportsRoutes);
 // Root route
 app.get('/', (req, res) => {
     res.send('API is running successfully!');

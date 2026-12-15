@@ -1,171 +1,276 @@
-// controllers/dashboard.controller.js
+import Sale from '../models/sale.model.js';
+import Purchase from '../models/purchases.model.js';
 import Product from '../models/products.model.js';
 import Customer from '../models/customer.model.js';
 import Supplier from '../models/suppliers.model.js';
-import Purchase from '../models/purchases.model.js';
-import Sale from '../models/sale.model.js';
-import Transaction from '../models/transactions.model.js';
-import { Category } from '../models/categories.model.js';
 import Expense from '../models/expenses.model.js';
+import Transaction from '../models/transactions.model.js';
+
+const MONTH_LABELS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+];
+
+const toMonthKey = (dateInput) => {
+  if (!dateInput) return null;
+
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    const [y, m] = dateInput.trim().split('-').map(Number);
+    if (y && m >= 1 && m <= 12) {
+      return `${MONTH_LABELS[m - 1]} ${y}`;
+    }
+  }
+
+  const d = new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${MONTH_LABELS[d.getMonth()]} ${d.getFullYear()}`;
+};
+
+const toDateStr = (dateInput) => {
+  if (!dateInput) return '';
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
+  const d = new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toISOString().split('T')[0];
+};
+
+const formatTime12h = (dateInput) => {
+  const d = new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  }).toLowerCase();
+};
+
+const buildLast6MonthsBuckets = () => {
+  const now = new Date();
+  const buckets = [];
+  const map = {};
+
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = `${MONTH_LABELS[d.getMonth()]} ${d.getFullYear()}`;
+    const entry = {
+      month: key,
+      revenue: 0,
+      profit: 0,
+      expenses: 0,
+      transactions: 0
+    };
+    buckets.push(entry);
+    map[key] = entry;
+  }
+
+  return { buckets, map };
+};
+
+const buildLast7DaysBuckets = () => {
+  const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const now = new Date();
+  const buckets = [];
+  const map = {};
+
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const isoDate = `${yyyy}-${mm}-${dd}`;
+    const entry = {
+      day: dayNames[d.getDay()],
+      date: isoDate,
+      sales: 0,
+      count: 0
+    };
+    buckets.push(entry);
+    map[isoDate] = entry;
+  }
+
+  return { buckets, map };
+};
 
 export const getDashboardSummary = async (req, res) => {
   try {
-    // ── Parallel fetch ─────────────────────────────────────────────────────────
-    const [products, customers, suppliers, purchases, sales, transactions, categories, expenses] = await Promise.all([
-      Product.find({}).populate('category', 'name'),
-      Customer.find({}),
-      Supplier.find({}),
-      Purchase.find({}).sort({ date: -1 }),
-      Sale.find({}).sort({ date: -1 }),
-      Transaction.find({}).sort({ createdAt: -1 }),
-      Category.find({}),
-      Expense.find({})
-    ]);
+    const [products, customers, suppliers, purchases, sales, expenses, transactions] =
+      await Promise.all([
+        Product.find({}).populate('category', 'name').lean(),
+        Customer.find({}).lean(),
+        Supplier.find({}).lean(),
+        Purchase.find({}).lean(),
+        Sale.find({}).populate('customer', 'name').lean(),
+        Expense.find({}).lean(),
+        Transaction.find({}).lean()
+      ]);
 
-    // ── Monthly Analytics (last 6 months) ─────────────────────────────────────
-    const monthlyMap = {};
-    const now = new Date();
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      const label = d.toLocaleString('en-PK', { month: 'short', year: 'numeric' });
-      monthlyMap[key] = { month: label, revenue: 0, profit: 0, expenses: 0, transactions: 0 };
-    }
+    const { buckets: monthlyAnalytics, map: monthlyMap } = buildLast6MonthsBuckets();
+    const { buckets: weeklySales, map: weeklyMap } = buildLast7DaysBuckets();
 
-    // Sales se revenue compute karo
-    sales.forEach(sale => {
-      const key = (sale.date || '').slice(0, 7);
-      if (!monthlyMap[key]) return;
-      monthlyMap[key].revenue += (sale.grandTotal || 0);
-      monthlyMap[key].transactions += 1;
-    });
+    // Revenue & transactions from non-cancelled sales
+    for (const sale of sales) {
+      const st = String(sale.status || '').toLowerCase();
+      if (st === 'cancelled' || st === 'void') continue;
 
-    // Real expenses from database
-    expenses.forEach(exp => {
-      const dateStr = exp.date ? exp.date.slice(0, 7) : '';
-      if (monthlyMap[dateStr]) {
-        monthlyMap[dateStr].expenses += (exp.amount || 0);
+      const amount = Number(sale.grandTotal ?? sale.subTotal ?? 0);
+      const mKey = toMonthKey(sale.date || sale.createdAt);
+      if (mKey && monthlyMap[mKey]) {
+        monthlyMap[mKey].revenue += amount;
+        monthlyMap[mKey].transactions += 1;
       }
-    });
 
-    // Profit = revenue - COGS (estimated as 25% of revenue if no transaction data)
-    Object.values(monthlyMap).forEach(m => {
-      m.profit = Math.max(0, m.revenue * 0.25); // 25% gross margin estimate
-    });
-
-    const monthlyAnalytics = Object.values(monthlyMap);
-
-    // ── Weekly Sales (last 7 days) ─────────────────────────────────────────────
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const weeklyMap = {};
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
-      weeklyMap[dateStr] = { day: dayNames[d.getDay()], sales: 0, count: 0 };
-    }
-    sales.forEach(sale => {
-      const key = (sale.date || '').slice(0, 10);
-      if (weeklyMap[key]) {
-        weeklyMap[key].sales += (sale.grandTotal || 0);
-        weeklyMap[key].count += 1;
+      const dStr = toDateStr(sale.date || sale.createdAt);
+      if (dStr && weeklyMap[dStr]) {
+        weeklyMap[dStr].sales += amount;
+        weeklyMap[dStr].count += 1;
       }
-    });
-    const weeklySales = Object.values(weeklyMap);
-
-    // ── Category Distribution (from transactions SALE type) ────────────────────
-    const categoryColors = ['#3b82f6','#06b6d4','#f59e0b','#eab308','#a3a3a3','#ec4899','#8b5cf6','#d97706','#38bdf8','#6b7280','#10b981','#ef4444'];
-
-    // Build productId -> categoryName map
-    const productCatMap = {};
-    products.forEach(p => {
-      productCatMap[String(p._id)] = (p.category && p.category.name) ? p.category.name : 'Others';
-    });
-
-    const catRevMap = {};
-    transactions.filter(t => t.type === 'SALE').forEach(t => {
-      const cat = productCatMap[String(t.product)] || 'Others';
-      catRevMap[cat] = (catRevMap[cat] || 0) + (t.totalAmount || 0);
-    });
-
-    // Fallback: agar transactions nahi hain toh products by category count karo
-    if (Object.keys(catRevMap).length === 0) {
-      products.forEach(p => {
-        const cat = (p.category && p.category.name) ? p.category.name : 'Others';
-        catRevMap[cat] = (catRevMap[cat] || 0) + (p.salePrice || 0);
-      });
     }
 
-    const categoryDistribution = Object.entries(catRevMap)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([name, value], i) => ({ name, value, color: categoryColors[i % categoryColors.length] }));
+    // Expenses strictly from Expense collection (single source of truth)
+    for (const exp of expenses) {
+      const st = String(exp.status || 'Paid').toLowerCase();
+      if (st === 'pending' || st === 'cancelled' || st === 'void') continue;
 
-    // ── Payment Method Share (from Sales) ──────────────────────────────────────
-    const paymentColors = { Cash: '#10b981', Card: '#3b82f6', Mobile: '#06b6d4', Credit: '#ef4444' };
-    const payMap = {};
-    sales.forEach(sale => {
-      const pm = sale.paymentMethod || 'Cash';
-      payMap[pm] = (payMap[pm] || 0) + (sale.grandTotal || 0);
-    });
-    const paymentMethodShare = Object.entries(payMap)
-      .sort((a, b) => b[1] - a[1])
-      .map(([name, value]) => ({ name, value, color: paymentColors[name] || '#6b7280' }));
+      const amount = Number(exp.amount ?? exp.totalAmount ?? 0);
+      const mKey = toMonthKey(exp.date || exp.createdAt);
+      if (mKey && monthlyMap[mKey]) {
+        monthlyMap[mKey].expenses += amount;
+      }
+    }
 
-    // ── Stock Levels (from SALE/PURCHASE transactions) ─────────────────────────
-    // Compute stock per product from transactions
-    const stockMap = {};
-    transactions.forEach(t => {
-      const pid = String(t.product);
-      if (!stockMap[pid]) stockMap[pid] = 0;
-      if (t.type === 'PURCHASE') stockMap[pid] += (t.quantity || 0);
-      else if (t.type === 'SALE' || t.type === 'RETURN') stockMap[pid] -= (t.quantity || 0);
-    });
+    // Compute monthly profit (25% gross margin estimate minus expenses)
+    for (const m of monthlyAnalytics) {
+      const grossEst = Number(m.revenue || 0) * 0.25;
+      m.profit = Number((grossEst - Number(m.expenses || 0)).toFixed(2));
+    }
 
-    // Attach stock to products and compute levels
-    let inStock = 0, lowStock = 0, outStock = 0;
-    const productsWithStock = products.map(p => {
-      const stock = Math.max(0, stockMap[String(p._id)] || 0);
-      const minS = p.minStock || 10;
-      if (stock === 0) outStock++;
-      else if (stock <= minS) lowStock++;
-      else inStock++;
-      return { ...p.toObject(), stock };
-    });
+    // Category distribution from sales items or product categories
+    const categoryTotals = {};
+    const productCategoryMap = {};
+    for (const p of products) {
+      const pId = String(p._id);
+      const catName =
+        (typeof p.category === 'object' && p.category?.name) ||
+        (typeof p.category === 'string' && p.category) ||
+        'General';
+      productCategoryMap[pId] = catName;
+    }
+
+    for (const sale of sales) {
+      const st = String(sale.status || '').toLowerCase();
+      if (st === 'cancelled' || st === 'void') continue;
+
+      if (Array.isArray(sale.items) && sale.items.length > 0) {
+        for (const item of sale.items) {
+          const catName =
+            productCategoryMap[String(item.product || item.productId || '')] ||
+            item.categoryName ||
+            'General';
+          const lineTotal =
+            Number(item.total ?? item.subTotal ?? (Number(item.price || item.salePrice || 0) * Number(item.quantity || 1))) || 0;
+          categoryTotals[catName] = (categoryTotals[catName] || 0) + lineTotal;
+        }
+      } else {
+        const fallbackCat =
+          products.length === 1 ? productCategoryMap[String(products[0]._id)] : 'General';
+        const amount = Number(sale.grandTotal ?? sale.subTotal ?? 0);
+        categoryTotals[fallbackCat] = (categoryTotals[fallbackCat] || 0) + amount;
+      }
+    }
+
+    const categoryPalette = ['#3b82f6', '#10b981', '#f59e0b', '#8b5cf6', '#ef4444', '#06b6d4'];
+    const categoryDistribution = Object.entries(categoryTotals).map(([name, value], idx) => ({
+      name,
+      value,
+      color: categoryPalette[idx % categoryPalette.length]
+    }));
+
+    // Payment method share from sales
+    const paymentTotals = {};
+    for (const sale of sales) {
+      const st = String(sale.status || '').toLowerCase();
+      if (st === 'cancelled' || st === 'void') continue;
+      const method = sale.paymentMethod || 'Cash';
+      const amt = Number(sale.paidAmount ?? sale.grandTotal ?? sale.subTotal ?? 0);
+      paymentTotals[method] = (paymentTotals[method] || 0) + amt;
+    }
+
+    const paymentPalette = {
+      Cash: '#10b981',
+      Card: '#3b82f6',
+      Bank: '#8b5cf6',
+      Credit: '#f59e0b'
+    };
+    const paymentMethodShare = Object.entries(paymentTotals).map(([name, value], idx) => ({
+      name,
+      value,
+      color: paymentPalette[name] || categoryPalette[idx % categoryPalette.length]
+    }));
+
+    // Stock levels breakdown
+    let inStock = 0;
+    let lowStock = 0;
+    let outOfStock = 0;
+
+    for (const p of products) {
+      const qty = Number(p.stock ?? p.quantity ?? 0);
+      const minSt = Number(p.minStock ?? 10);
+      if (qty <= 0) {
+        outOfStock += 1;
+      } else if (qty <= minSt) {
+        lowStock += 1;
+      } else {
+        inStock += 1;
+      }
+    }
 
     const stockLevels = [
       { name: 'In Stock', value: inStock, color: '#10b981' },
       { name: 'Low Stock', value: lowStock, color: '#f59e0b' },
-      { name: 'Out of Stock', value: outStock, color: '#ef4444' }
+      { name: 'Out of Stock', value: outOfStock, color: '#ef4444' }
     ];
 
-    // ── Recent Sales (Activity Feed) ───────────────────────────────────────────
-    const recentTransactions = sales.slice(0, 10).map(s => ({
-      id: s.invoiceNumber,
-      date: s.date,
-      time: s.createdAt ? new Date(s.createdAt).toLocaleTimeString('en-PK', { hour: '2-digit', minute: '2-digit' }) : '',
-      total: s.grandTotal,
-      paymentType: s.paymentMethod,
-      customer: s.customer ? String(s.customer) : 'Walk-In',
-      status: s.status
+    // Recent transactions (latest 10 sales)
+    const sortedSales = [...sales].sort(
+      (a, b) => new Date(b.createdAt || b.date || 0) - new Date(a.createdAt || a.date || 0)
+    );
+
+    const recentTransactions = sortedSales.slice(0, 10).map((s) => ({
+      id: s.invoiceNumber || String(s._id),
+      date: toDateStr(s.date || s.createdAt),
+      time: formatTime12h(s.createdAt || s.date),
+      total: Number(s.grandTotal ?? s.subTotal ?? 0),
+      paymentType: s.paymentMethod || 'Cash',
+      customer:
+        (typeof s.customer === 'object' && s.customer?.name) ||
+        s.customerName ||
+        'Walk-In',
+      status: s.status || 'paid'
     }));
 
-    res.status(200).json({
-      products: productsWithStock,
+    const cleanWeeklySales = weeklySales.map(({ day, sales: sVal, count }) => ({
+      day,
+      sales: sVal,
+      count
+    }));
+
+    return res.status(200).json({
+      products,
       customers,
       suppliers,
       purchases,
       sales,
       monthlyAnalytics,
-      weeklySales,
+      weeklySales: cleanWeeklySales,
       categoryDistribution,
       paymentMethodShare,
       stockLevels,
       recentTransactions,
+      transactionCount: transactions.length
     });
-
   } catch (error) {
-    console.error('Dashboard summary error:', error);
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
