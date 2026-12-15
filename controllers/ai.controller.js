@@ -17,8 +17,8 @@ const buildContext = async () => {
     Product.find({}).populate('category', 'name').lean(),
     Customer.find({}).lean(),
     Supplier.find({}).lean(),
-    Purchase.find({}).populate('supplier', 'name').lean(),
-    Sale.find({}).lean(),
+    Purchase.find({}).populate('supplier', 'name').sort({ createdAt: -1 }).lean(),
+    Sale.find({}).sort({ createdAt: -1 }).lean(),
     Transaction.find({}).lean(),
     Category.find({}).lean(),
   ]);
@@ -26,10 +26,12 @@ const buildContext = async () => {
   // Stock per product from transactions
   const stockMap = {};
   transactions.forEach(t => {
+    if (!t.product) return;
     const pid = String(t.product);
     if (!stockMap[pid]) stockMap[pid] = 0;
-    if (t.type === 'PURCHASE') stockMap[pid] += (t.quantity || 0);
-    else if (t.type === 'SALE') stockMap[pid] -= (t.quantity || 0);
+    const qty = Number(t.quantity || 0);
+    if (t.type === 'PURCHASE' || t.type === 'RETURN' || t.type === 'ADJUSTMENT') stockMap[pid] += qty;
+    else if (t.type === 'SALE' || t.type === 'WASTAGE') stockMap[pid] -= qty;
   });
 
   const productsWithStock = products.map(p => ({
@@ -42,8 +44,11 @@ const buildContext = async () => {
   const outOfStockProducts = productsWithStock.filter(p => p.currentStock === 0);
   const inStockProducts = productsWithStock.filter(p => p.currentStock > (p.minStock || 10));
 
-  const totalRevenue = sales.reduce((s, sale) => s + (sale.grandTotal || 0), 0);
-  const totalPayable = purchases.reduce((s, po) => s + (po.totalAmount || 0), 0);
+  const validSales = sales.filter(s => !['void', 'cancelled', 'rejected'].includes(String(s.status || '').toLowerCase()));
+  const approvedPurchases = purchases.filter(po => ['Approved', 'Received'].includes(po.status));
+
+  const totalRevenue = validSales.reduce((s, sale) => s + (sale.grandTotal || 0), 0);
+  const totalPayable = approvedPurchases.reduce((s, po) => s + (po.totalAmount || 0), 0);
   const totalCustomerBalance = customers.reduce((s, c) => s + (c.balance || 0), 0);
   const totalSupplierBalance = suppliers.reduce((s, sup) => s + (sup.balance || 0), 0);
 
@@ -190,21 +195,30 @@ export const chatWithAI = async (req, res) => {
     sendChunk('status', 'Analyzing with Gemini 2.5 Flash...');
 
     const model = genAI.getGenerativeModel({
-      model: 'Gemini-3.1-Flash-Lite',
+      model: 'gemini-2.5-flash',
       systemInstruction: buildSystemPrompt(context),
     });
 
-    // Build chat history for multi-turn
-    const chatHistory = history.map(msg => ({
-     role: msg.role === 'assistant' ? 'model' : msg.role,
-      parts: [{ text: msg.content }],
-    })).filter(msg => msg.role === 'user' );
+    // Build alternating user/model chat history starting with user
+    const rawHistory = Array.isArray(history) ? history : [];
+    const mappedHistory = rawHistory
+      .filter(msg => msg && typeof msg.content === 'string' && msg.content.trim())
+      .map(msg => ({
+        role: msg.role === 'assistant' || msg.role === 'model' ? 'model' : 'user',
+        parts: [{ text: msg.content }],
+      }));
 
-    const validHistory = chatHistory.length > 0 && chatHistory[0].role !== 'user' 
-    ? chatHistory.slice(1) 
-    : chatHistory;
+    const firstUserIdx = mappedHistory.findIndex(msg => msg.role === 'user');
+    const trimmedHistory = firstUserIdx === -1 ? [] : mappedHistory.slice(firstUserIdx);
 
-    const chat = model.startChat({ history: chatHistory });
+    const validHistory = [];
+    for (const entry of trimmedHistory) {
+      if (validHistory.length === 0 || validHistory[validHistory.length - 1].role !== entry.role) {
+        validHistory.push(entry);
+      }
+    }
+
+    const chat = model.startChat({ history: validHistory });
 
     const result = await chat.sendMessageStream(message);
 

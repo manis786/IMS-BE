@@ -1,5 +1,8 @@
+import mongoose from 'mongoose';
 import Account from '../models/accounts.model.js';
-import Transaction from '../models/transactions.model.js'
+import Transaction from '../models/transactions.model.js';
+import JournalEntry from '../models/journal.model.js';
+import Voucher from '../models/voucher.model.js';
 export const getChartOfAccounts = async (req, res) => {
   try {
     const allAccounts = await Account.find().sort({ code: 1 });
@@ -32,9 +35,17 @@ export const getChartOfAccounts = async (req, res) => {
 export const createAccount = async (req, res) => {
   try {
     let { name, code, isGroup, parent, level, type } = req.body;
+    const numericLevel = Number(level);
+
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ success: false, message: "Account name is required" });
+    }
 
     // 🔥 FIX 1: Agar level 3 hai aur parent mojood hai tabhi auto-generate karein
-    if (level === 3 && parent && parent !== "") {
+    if (numericLevel === 3 && parent && parent !== "") {
+      if (!mongoose.Types.ObjectId.isValid(parent)) {
+        return res.status(400).json({ success: false, message: "Invalid parent account ID!" });
+      }
       // Pehle parent account (Level 2) ki details nikalo
       const parentAccount = await Account.findById(parent);
       if (!parentAccount) {
@@ -44,15 +55,14 @@ export const createAccount = async (req, res) => {
       // Dhundo ke is parent ke andar aakhri account code kya chal raha hai
       const lastSibling = await Account.findOne({ parent: parent }).sort({ code: -1 });
 
-      let newCode;
-      if (lastSibling) {
-        newCode = String(parseInt(lastSibling.code) + 1);
-      } else {
-        newCode = String(parseInt(parentAccount.code) + 1);
+      const baseNum = lastSibling ? parseInt(lastSibling.code, 10) : parseInt(parentAccount.code, 10);
+      if (Number.isNaN(baseNum)) {
+        return res.status(400).json({ success: false, message: "Cannot auto-generate numeric code from non-numeric parent/sibling code." });
       }
+      const newCode = String(baseNum + 1);
 
       const newAccount = await Account.create({
-        name,
+        name: String(name).trim(),
         code: newCode,
         level: 3,
         type: parentAccount.type, // Parent ki type inherit hogi
@@ -67,9 +77,9 @@ export const createAccount = async (req, res) => {
     const finalParent = (!parent || parent === "") ? null : parent;
 
     const fallbackAccount = await Account.create({
-      name,
+      name: String(name).trim(),
       code,
-      level,
+      level: numericLevel || level,
       type,
       parent: finalParent,
       isGroup: isGroup || false
@@ -78,6 +88,9 @@ export const createAccount = async (req, res) => {
     res.status(201).json({ success: true, data: fallbackAccount });
 
   } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({ success: false, message: "Account code already exists." });
+    }
     res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -112,6 +125,14 @@ export const updateAccount = async (req, res) => {
 // Complete Seeding Script from PDF Template
 export const seedSystemAccounts = async (req, res) => {
   try {
+    const confirmFlag = req.body?.confirm || req.query?.confirm;
+    if (confirmFlag !== 'WIPE') {
+      return res.status(400).json({
+        success: false,
+        message: "Safety check: Seeding wipes and replaces the entire Chart of Accounts. Pass confirm='WIPE' in body or query to proceed."
+      });
+    }
+
     // 1. Purana data wipe-out karein
     await Account.deleteMany({});
 
@@ -250,7 +271,10 @@ export const getParentGroups = async (req, res) => {
 export const deleteAccount = async (req, res) => {
   try {
     const { id } = req.params;
-// Account find karo pehle taake uska code pata chal sake
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, message: "Invalid account ID format" });
+    }
+    // Account find karo pehle taake uska code pata chal sake
     const accountToDelete = await Account.findById(id);
     if (!accountToDelete) {
       return res.status(404).json({ success: false, message: "Account not found" });
@@ -275,13 +299,16 @@ export const deleteAccount = async (req, res) => {
       });
     }
 
-    // CHECK 2: Kya is account par koi bhi transaction record exist karta hai?
-    // Yeh query check karegi ke transaction collection mein yeh id kisi bhi entry mein use hui hai ya nahi
-    const hasTransactions = await Transaction.findOne({ accountId: id }); // Agar aapki field ka naam account hai to { account: id } check karein
-    if (hasTransactions) {
+    // CHECK 2: Kya is account par koi bhi transaction, journal entry, ya voucher record exist karta hai?
+    const [hasTransactions, hasJournalEntries, hasVouchers] = await Promise.all([
+      Transaction.exists({ accountId: id }),
+      JournalEntry.exists({ 'lines.accountId': id }),
+      Voucher.exists({ 'items.account': id })
+    ]);
+    if (hasTransactions || hasJournalEntries || hasVouchers) {
       return res.status(400).json({ 
         success: false, 
-        message: "This account cannot be deleted because it has active transaction records linked to it!" 
+        message: "This account cannot be deleted because it has active transaction, journal, or voucher records linked to it!" 
       });
     }
 

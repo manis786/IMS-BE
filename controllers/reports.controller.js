@@ -1,13 +1,24 @@
 import Account from '../models/accounts.model.js';
 import JournalEntry from '../models/journal.model.js';
 
+const buildDateFilter = (fromDate, toDate) => {
+  const filter = {};
+  if (fromDate || toDate) {
+    filter.date = {};
+    if (fromDate) filter.date.$gte = new Date(`${fromDate}T00:00:00.000Z`);
+    if (toDate) filter.date.$lte = new Date(`${toDate}T23:59:59.999Z`);
+  }
+  return filter;
+};
+
 export const getTrialBalance = async (req, res) => {
   try {
     const hideZero = req.query.hideZero === 'true';
+    const { fromDate, toDate } = req.query;
+    const dateMatch = buildDateFilter(fromDate, toDate);
 
     // 1. Fetch all accounts sorted by code
     const accounts = await Account.find({}).sort({ code: 1 }).lean();
-    console.log("Accounts Count:", accounts.length);
 
     if (!accounts || accounts.length === 0) {
       return res.status(200).json({
@@ -17,7 +28,11 @@ export const getTrialBalance = async (req, res) => {
     }
 
     // 2. Aggregate Balances from Journal Entries (Directly matching account IDs)
-    const balances = await JournalEntry.aggregate([
+    const pipeline = [];
+    if (Object.keys(dateMatch).length > 0) {
+      pipeline.push({ $match: dateMatch });
+    }
+    pipeline.push(
       { $unwind: "$lines" },
       {
         $group: {
@@ -26,8 +41,8 @@ export const getTrialBalance = async (req, res) => {
           totalCredit: { $sum: "$lines.credit" }
         }
       }
-    ]);
-    console.log("Balances Fetched:", balances.length)
+    );
+    const balances = await JournalEntry.aggregate(pipeline);
 
     const balanceMap = {};
     balances.forEach(b => {
@@ -158,7 +173,33 @@ export const getTrialBalance = async (req, res) => {
     };
 
     const finalRows = flattenReport(tree);
-console.log("Final Rows sent to UI:", finalRows.length)
+
+    // Preserve ledger accuracy if any journal lines reference deleted/unmapped accounts
+    let unmappedDebit = 0;
+    let unmappedCredit = 0;
+    for (const [accId, bal] of Object.entries(balanceMap)) {
+      if (!accountMap[accId]) {
+        unmappedDebit += Number(bal.debit || 0);
+        unmappedCredit += Number(bal.credit || 0);
+      }
+    }
+    if (unmappedDebit > 0 || unmappedCredit > 0) {
+      grandTotalDebit += unmappedDebit;
+      grandTotalCredit += unmappedCredit;
+      finalRows.push({
+        _id: 'unmapped-accounts',
+        parentId: null,
+        code: 'UNMAPPED',
+        name: 'Unmapped / Deleted Accounts',
+        debit: unmappedDebit,
+        credit: unmappedCredit,
+        depth: 0,
+        level: 1,
+        hasChildren: false,
+        rowType: 'ACCOUNT'
+      });
+    }
+
     return res.status(200).json({
       success: true,
       data: {

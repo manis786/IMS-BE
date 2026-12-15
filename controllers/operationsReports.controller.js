@@ -1,14 +1,44 @@
 import Transaction from '../models/transactions.model.js';
 import Expense from '../models/expenses.model.js';
 import Product from '../models/products.model.js';
-import Purchase from '../models/purchases.model.js';
+
+const APP_TIMEZONE = process.env.APP_TIMEZONE || 'Asia/Karachi';
 
 const toDayString = (val, fallback = '') => {
   if (!val) return fallback;
-  if (typeof val === 'string') return val.split('T')[0];
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) {
+    return val.trim();
+  }
   const d = new Date(val);
   if (Number.isNaN(d.getTime())) return fallback;
-  return d.toISOString().split('T')[0];
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: APP_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).format(d);
+  } catch {
+    return d.toISOString().split('T')[0];
+  }
+};
+
+const getLocalHour = (val) => {
+  const d = new Date(val || Date.now());
+  if (Number.isNaN(d.getTime())) return 12;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: APP_TIMEZONE,
+      hour: 'numeric',
+      hour12: false
+    }).formatToParts(d);
+    const hourPart = parts.find((p) => p.type === 'hour')?.value;
+    const h = Number(hourPart);
+    if (!Number.isNaN(h)) return h === 24 ? 0 : h;
+  } catch {
+    // Fallback to UTC hour if Intl timeZone fails
+  }
+  return d.getUTCHours();
 };
 
 const getDayRange = (dateStr) => {
@@ -82,7 +112,8 @@ export const getDailyCashRegister = async (req, res) => {
       (e) =>
         (e.date || toDayString(e.createdAt, day)) === day &&
         String(e.status || 'Paid').toLowerCase() !== 'unpaid' &&
-        String(e.status || 'Paid').toLowerCase() !== 'pending'
+        String(e.status || 'Paid').toLowerCase() !== 'pending' &&
+        !/\[VOUCHER:/i.test(String(e.description || ''))
     );
 
     const rawEntries = [];
@@ -105,7 +136,12 @@ export const getDailyCashRegister = async (req, res) => {
           sortTime
         });
       } else if (t.type === 'VOUCHER') {
-        const isOutflow = /payment|out/i.test(String(t.notes || ''));
+        const isOutflow =
+          t.direction === 'OUT'
+            ? true
+            : t.direction === 'IN'
+            ? false
+            : /^C[P]|^B[P]/i.test(String(t.refId || '')) || /payment|out/i.test(String(t.notes || ''));
         rawEntries.push({
           id: String(t._id),
           time: toDayString(t.createdAt, day),
@@ -347,38 +383,7 @@ export const getItemCardexLedger = async (req, res) => {
       .sort({ createdAt: 1 })
       .lean();
 
-    const purQuery = {};
-    if (dateRange) purQuery.date = dateRange;
-
-    const purchases = await Purchase.find(purQuery)
-      .populate('items.product', 'name id barcode')
-      .sort({ date: 1 })
-      .lean();
-
     const movements = [];
-
-    for (const p of purchases) {
-      const d = toDayString(p.date || p.createdAt);
-      for (const line of p.items || []) {
-        const prodObj = line.product && typeof line.product === 'object' ? line.product : null;
-        const itemName = prodObj?.name || 'Purchased Item';
-        if (item !== 'ALL' && itemName !== item) continue;
-
-        const qtyIn = Number(line.quantity || 0);
-        if (!qtyIn) continue;
-
-        movements.push({
-          id: `PUR-${p._id}-${prodObj?._id || itemName}`,
-          date: d,
-          ref: `PO-${String(p._id).slice(-6)}`,
-          itemName,
-          movementType: 'PURCHASE IN',
-          qtyIn,
-          qtyOut: 0,
-          sortTime: new Date(p.date || p.createdAt || d).getTime()
-        });
-      }
-    }
 
     for (const t of txns) {
       const prodObj = t.product && typeof t.product === 'object' ? t.product : null;
@@ -388,15 +393,23 @@ export const getItemCardexLedger = async (req, res) => {
       const qty = Number(t.quantity || 0);
       if (!qty) continue;
 
-      const isIn = t.type === 'RETURN' || (t.type === 'ADJUSTMENT' && qty > 0);
+      const isIn =
+        t.type === 'PURCHASE' ||
+        t.type === 'RETURN' ||
+        (t.type === 'ADJUSTMENT' && qty > 0);
       const d = toDayString(t.createdAt);
 
       movements.push({
         id: `TXN-${t._id}`,
         date: d,
-        ref: t.refId || `${t.type}-${String(t._id).slice(-6)}`,
+        ref: t.refId || (t.purchaseId ? `PO-${String(t.purchaseId).slice(-6)}` : `${t.type}-${String(t._id).slice(-6)}`),
         itemName,
-        movementType: t.type === 'SALE' ? 'SALE OUT' : `${t.type} ${isIn ? 'IN' : 'OUT'}`,
+        movementType:
+          t.type === 'SALE'
+            ? 'SALE OUT'
+            : t.type === 'PURCHASE'
+            ? 'PURCHASE IN'
+            : `${t.type} ${isIn ? 'IN' : 'OUT'}`,
         qtyIn: isIn ? Math.abs(qty) : 0,
         qtyOut: isIn ? 0 : Math.abs(qty),
         sortTime: new Date(t.createdAt || d).getTime()
@@ -442,19 +455,24 @@ export const getPeakHourAnalytics = async (req, res) => {
       hour: h,
       slotLabel: formatHourSlot(h),
       ordersCount: 0,
-      salesAmount: 0
+      salesAmount: 0,
+      _orderIds: new Set()
     }));
 
     for (const txn of saleTxns) {
-      const dt = new Date(txn.createdAt || Date.now());
-      const hour = Number.isNaN(dt.getTime()) ? 12 : dt.getHours();
-      buckets[hour].ordersCount += 1;
+      const hour = getLocalHour(txn.createdAt);
+      const orderKey = txn.saleId ? String(txn.saleId) : String(txn._id);
+      buckets[hour]._orderIds.add(orderKey);
       buckets[hour].salesAmount += Number(txn.totalAmount || 0);
     }
 
     const totalSales = buckets.reduce((sum, b) => sum + b.salesAmount, 0);
 
     const rows = buckets
+      .map(({ _orderIds, ...b }) => ({
+        ...b,
+        ordersCount: _orderIds.size
+      }))
       .filter((b) => b.ordersCount > 0 || b.salesAmount > 0)
       .map((b) => ({
         ...b,

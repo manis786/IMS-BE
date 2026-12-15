@@ -1,8 +1,10 @@
 import dotenv from "dotenv"
 import dns from "dns"
 
-dns.setDefaultResultOrder("ipv4first");
-dns.setServers(["8.8.8.8", "1.1.1.1"]);
+if (process.env.NODE_ENV !== "production" && process.env.NODE_ENV !== "test") {
+    dns.setDefaultResultOrder("ipv4first");
+    dns.setServers(["8.8.8.8", "1.1.1.1"]);
+}
 dotenv.config()
 
 const config = {

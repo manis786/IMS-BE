@@ -3,8 +3,10 @@ import Transaction from '../models/transactions.model.js';
 import Sale from '../models/sale.model.js';
 import Purchase from '../models/purchases.model.js';
 import Customer from '../models/customer.model.js';
+import Supplier from '../models/suppliers.model.js';
 import { postToLedger } from '../libs/journalHelper.js';
 import { resolvePaymentAccount, resolveAccountByRole } from '../libs/paymentAccountResolver.js';
+import { postCreditSaleLedgerIfMissing } from './sales.controller.js';
 
 export const receiveCustomerPayment = async (req, res) => {
   const session = await mongoose.startSession();
@@ -13,12 +15,12 @@ export const receiveCustomerPayment = async (req, res) => {
   try {
     const { customerId, amountPaid, paymentMethod, referenceNo } = req.body;
 
-    if (!customerId || !amountPaid || !paymentMethod) {
+    if (!customerId || !mongoose.Types.ObjectId.isValid(customerId) || !amountPaid || !paymentMethod) {
       await session.abortTransaction();
       session.endSession();
       return res.status(400).json({
         success: false,
-        message: 'Customer ID, amount paid, and payment method are required.'
+        message: 'Valid customer ID, amount paid, and payment method are required.'
       });
     }
 
@@ -51,6 +53,7 @@ export const receiveCustomerPayment = async (req, res) => {
 
     const unpaidInvoices = await Sale.find({
       customer: customerId,
+      status: { $nin: ['void', 'cancelled', 'rejected'] },
       $or: [
         { paymentStatus: { $ne: 'Paid' } },
         { remainingAmount: { $gt: 0 } },
@@ -70,6 +73,10 @@ export const receiveCustomerPayment = async (req, res) => {
 
       if (dueAmount <= 0) continue;
 
+      if (invoice.paymentMethod === 'Credit') {
+        await postCreditSaleLedgerIfMissing(invoice, session);
+      }
+
       if (remainingPayment >= dueAmount) {
         remainingPayment -= dueAmount;
         invoice.paidAmount = invoiceTotal;
@@ -80,6 +87,9 @@ export const receiveCustomerPayment = async (req, res) => {
         invoice.paidAmount = alreadyPaid + remainingPayment;
         invoice.paymentStatus = 'Partial';
         invoice.remainingAmount = Math.max(0, invoiceTotal - invoice.paidAmount);
+        if (invoice.status === 'pending') {
+          invoice.status = 'approved';
+        }
         remainingPayment = 0;
       }
 
@@ -146,12 +156,12 @@ export const paySupplierBill = async (req, res) => {
   try {
     const { supplierId, amountPaid, paymentMethod, referenceNo } = req.body;
 
-    if (!supplierId || !amountPaid || !paymentMethod) {
+    if (!supplierId || !mongoose.Types.ObjectId.isValid(supplierId) || !amountPaid || !paymentMethod) {
       await session.abortTransaction();
       session.endSession();
       return res.status(400).json({
         success: false,
-        message: 'Supplier ID, amount paid, and payment method are required.'
+        message: 'Valid supplier ID, amount paid, and payment method are required.'
       });
     }
 
@@ -184,6 +194,7 @@ export const paySupplierBill = async (req, res) => {
 
     const unpaidBills = await Purchase.find({
       supplier: supplierId,
+      status: { $in: ['Approved', 'Received'] },
       paymentStatus: { $ne: 'Paid' }
     }).sort({ createdAt: 1 }).session(session);
 
@@ -216,6 +227,12 @@ export const paySupplierBill = async (req, res) => {
         remainingAmount: Math.max(0, billTotal - bill.paidAmount)
       });
     }
+
+    await Supplier.findByIdAndUpdate(
+      supplierId,
+      { $inc: { balance: -paidAmountVal } },
+      { session }
+    );
 
     const advanceAmount = remainingPayment > 0 ? remainingPayment : 0;
 

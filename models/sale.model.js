@@ -22,8 +22,14 @@ const saleSchema = new mongoose.Schema({
     type: String, 
     enum: ['paid', 'pending', 'approved', 'rejected', 'hold', 'void', 'cancelled'], 
     default: 'paid' 
-  }
+  },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Users', default: null },
+  approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Users', default: null }
 }, { timestamps: true });
+
+saleSchema.index({ customer: 1, status: 1, createdAt: -1 });
+saleSchema.index({ createdAt: -1 });
+saleSchema.index({ date: 1 });
 
 const Sale = mongoose.model('Sale', saleSchema);
 export default Sale;

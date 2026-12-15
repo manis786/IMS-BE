@@ -1,4 +1,7 @@
-import  Product  from '../models/products.model.js';
+import mongoose from 'mongoose';
+import Product from '../models/products.model.js';
+import Transaction from '../models/transactions.model.js';
+import Purchase from '../models/purchases.model.js';
 import { sendResponse } from '../libs/responseHandler.js';
 
 // 1. Get All Products
@@ -41,7 +44,21 @@ export const getAllProducts = async (req, res) => {
               in: {
                 $add: [
                   "$$value",
-                  { $cond: [{ $in: ["$$this.type", ["PURCHASE", "RETURN"]] }, "$$this.quantity", { $multiply: ["$$this.quantity", -1] }] }
+                  {
+                    $switch: {
+                      branches: [
+                        {
+                          case: { $in: ["$$this.type", ["PURCHASE", "RETURN", "ADJUSTMENT"]] },
+                          then: { $ifNull: ["$$this.quantity", 0] }
+                        },
+                        {
+                          case: { $in: ["$$this.type", ["SALE", "WASTAGE"]] },
+                          then: { $multiply: [{ $ifNull: ["$$this.quantity", 0] }, -1] }
+                        }
+                      ],
+                      default: 0
+                    }
+                  }
                 ]
               }
             }
@@ -57,20 +74,42 @@ export const getAllProducts = async (req, res) => {
 
 // 2. Create Product
 export const createProduct = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
   try {
     const { id, name, brand, category, costPrice, salePrice, stock, minStock, barcode, status } = req.body;
 
-    if (!name || !costPrice || !salePrice) {
+    if (
+      !name ||
+      !category ||
+      costPrice === undefined ||
+      costPrice === null ||
+      salePrice === undefined ||
+      salePrice === null
+    ) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(400).json({ success: false, message: "Required fields missing" });
+    }
+
+    const numCost = Number(costPrice);
+    const numSale = Number(salePrice);
+    const initialStock = Number(stock) || 0;
+
+    if (Number.isNaN(numCost) || numCost < 0 || Number.isNaN(numSale) || numSale < 0) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ success: false, message: "Valid non-negative prices are required" });
     }
 
     const payload = {
       name,
       brand: brand || '',
       category,
-      costPrice: Number(costPrice),
-      salePrice: Number(salePrice),
-      stock: Number(stock) || 0,
+      costPrice: numCost,
+      salePrice: numSale,
+      stock: initialStock,
       minStock: Number(minStock) || 10,
       barcode: barcode || '',
       status: status || 'active'
@@ -80,9 +119,27 @@ export const createProduct = async (req, res) => {
       payload.id = id.trim();
     }
 
-    const newProduct = await Product.create(payload);
+    const [newProduct] = await Product.create([payload], { session });
+
+    if (initialStock !== 0) {
+      await Transaction.create([{
+        product: newProduct._id,
+        type: 'ADJUSTMENT',
+        quantity: initialStock,
+        price: numCost,
+        totalAmount: initialStock * numCost,
+        refId: newProduct.id || String(newProduct._id),
+        notes: 'Opening Stock'
+      }], { session });
+    }
+
+    await session.commitTransaction();
+    session.endSession();
+
     res.status(201).json({ success: true, data: newProduct });
   } catch (error) {
+    await session.abortTransaction();
+    session.endSession();
     console.error("Mongoose Save Error:", error);
     res.status(500).json({ success: false, message: error.message });
   }
@@ -93,9 +150,22 @@ export const createProduct = async (req, res) => {
 export const updateProduct = async (req, res) => {
   try {
     const { id } = req.params; // Yahan MongoDB ki '_id' aa rahi hai
-    
-    // findOneAndUpdate ke bajaye findByIdAndUpdate use karein
-    const updated = await Product.findByIdAndUpdate(id, req.body, { new: true });
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return sendResponse(res, 400, false, 'Invalid product ID format');
+    }
+
+    const allowedFields = ['id', 'name', 'brand', 'category', 'costPrice', 'salePrice', 'minStock', 'barcode', 'status'];
+    const updateData = {};
+    for (const key of allowedFields) {
+      if (req.body[key] !== undefined) {
+        updateData[key] = req.body[key];
+      }
+    }
+
+    const updated = await Product.findByIdAndUpdate(id, updateData, {
+      new: true,
+      runValidators: true
+    });
 
     if (!updated) {
       return sendResponse(res, 404, false, 'Product not found');
@@ -111,6 +181,23 @@ export const updateProduct = async (req, res) => {
 export const deleteProduct = async (req, res) => {
   try {
     const { id } = req.params; // Yeh MongoDB ki '_id' hai
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return sendResponse(res, 400, false, 'Invalid product ID format');
+    }
+
+    const [hasTxns, hasPurchases] = await Promise.all([
+      Transaction.exists({ product: id }),
+      Purchase.exists({ 'items.product': id })
+    ]);
+    if (hasTxns || hasPurchases) {
+      return sendResponse(
+        res,
+        400,
+        false,
+        'Cannot delete product with existing transaction or purchase history. Set status to inactive instead.'
+      );
+    }
+
     const deleted = await Product.findByIdAndDelete(id); // ID se delete karein
 
     if (!deleted) {

@@ -5,6 +5,8 @@ import Account from '../models/accounts.model.js';
 import Transaction from '../models/transactions.model.js';
 import Expense from '../models/expenses.model.js';
 
+const escapeRegex = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const inferBucketFromAccount = (acc) => {
   const name = String(acc?.name || '').toLowerCase();
   if (name.includes('cash')) return { paymentMethod: 'Cash', bucket: 'CASH' };
@@ -99,8 +101,20 @@ export const createVoucher = async (req, res) => {
     let totalCredit = 0;
 
     for (const item of items) {
-      totalDebit += Number(item.debit) || 0;
-      totalCredit += Number(item.credit) || 0;
+      if (!item.account || !mongoose.Types.ObjectId.isValid(item.account)) {
+        await session.abortTransaction();
+        session.endSession();
+        return res.status(400).json({ success: false, message: 'Each voucher item must reference a valid account.' });
+      }
+      const d = Number(item.debit) || 0;
+      const c = Number(item.credit) || 0;
+      if (d < 0 || c < 0) {
+        await session.abortTransaction();
+        session.endSession();
+        return res.status(400).json({ success: false, message: 'Voucher debit and credit amounts cannot be negative.' });
+      }
+      totalDebit += d;
+      totalCredit += c;
     }
 
     if (Math.abs(totalDebit - totalCredit) > 0.01) {
@@ -117,7 +131,8 @@ export const createVoucher = async (req, res) => {
       voucherNumber,
       date: date || Date.now(),
       items,
-      totalAmount: totalDebit
+      totalAmount: totalDebit,
+      createdBy: req.user?._id || null
     });
 
     const savedVoucher = await newVoucher.save({ session });
@@ -158,6 +173,7 @@ export const createVoucher = async (req, res) => {
           totalAmount: Math.abs(netMovement),
           paymentMethod: inferred.paymentMethod,
           paymentBucket: inferred.bucket,
+          direction: netMovement >= 0 ? 'IN' : 'OUT',
           accountId: accDoc._id,
           refId: savedVoucher.voucherNumber,
           notes: item.narration || narration || `${savedVoucher.voucherType} (${accDoc.name})`
@@ -231,7 +247,7 @@ export const deleteVoucher = async (req, res) => {
 
     if (voucher.voucherNumber) {
       await Expense.deleteMany({
-        description: { $regex: `\\[VOUCHER:${voucher.voucherNumber}\\]` }
+        description: { $regex: `\\[VOUCHER:${escapeRegex(voucher.voucherNumber)}\\]` }
       }).session(session);
     }
 

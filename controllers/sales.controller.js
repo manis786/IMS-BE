@@ -3,10 +3,128 @@ import Sale from '../models/sale.model.js';
 import Transaction from '../models/transactions.model.js';
 import Product from '../models/products.model.js';
 import Customer from '../models/customer.model.js';
+import JournalEntry from '../models/journal.model.js';
 import { postToLedger } from '../libs/journalHelper.js';
 import { resolvePaymentAccount, resolveAccountByRole } from '../libs/paymentAccountResolver.js';
+import { parsePagination, buildPaginationMeta } from '../libs/pagination.js';
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
+
+const buildSaleJournalLines = async ({
+  settlementAccountId,
+  revenueAccountId,
+  cogsAccountId,
+  inventoryAccountId,
+  grandTotal,
+  subTotal,
+  totalCOGS,
+  taxVal,
+  deliveryVal,
+  discountVal,
+  session
+}) => {
+  const lines = [
+    { accountId: settlementAccountId, debit: grandTotal, credit: 0 },
+    { accountId: revenueAccountId, debit: 0, credit: subTotal },
+    { accountId: cogsAccountId, debit: totalCOGS, credit: 0 },
+    { accountId: inventoryAccountId, debit: 0, credit: totalCOGS }
+  ];
+
+  if (taxVal > 0) {
+    const taxAccount = await resolveAccountByRole('TAX', session);
+    if (!taxAccount) {
+      throw new Error('Sales Tax Payable account is missing in Chart of Accounts!');
+    }
+    lines.push({ accountId: taxAccount._id, debit: 0, credit: taxVal });
+  }
+
+  if (deliveryVal > 0) {
+    const deliveryAccount = await resolveAccountByRole('DELIVERY', session);
+    if (!deliveryAccount) {
+      throw new Error('Delivery Fees account is missing in Chart of Accounts!');
+    }
+    lines.push({ accountId: deliveryAccount._id, debit: 0, credit: deliveryVal });
+  }
+
+  if (discountVal > 0) {
+    const discountAccount = await resolveAccountByRole('DISCOUNT', session);
+    if (!discountAccount) {
+      throw new Error('Sales Discounts account is missing in Chart of Accounts!');
+    }
+    lines.push({ accountId: discountAccount._id, debit: discountVal, credit: 0 });
+  }
+
+  return lines;
+};
+
+export const postCreditSaleLedgerIfMissing = async (saleDoc, session) => {
+  if (!saleDoc || saleDoc.paymentMethod !== 'Credit') {
+    return false;
+  }
+
+  const existingLedger = await JournalEntry.exists({
+    referenceId: saleDoc._id,
+    referenceType: 'CREDIT_SALE'
+  }).session(session);
+
+  if (existingLedger) {
+    return false;
+  }
+
+  const stockTransactions = await Transaction.find({ saleId: saleDoc._id }).session(session);
+  let totalCOGS = 0;
+
+  for (const trans of stockTransactions) {
+    const prod = await Product.findById(trans.product).session(session);
+    if (prod) totalCOGS += Number(prod.costPrice || 0) * Number(trans.quantity || 0);
+  }
+
+  const receivableAccount = await resolveAccountByRole('RECEIVABLE', session);
+  const revenueAccount = await resolveAccountByRole('REVENUE', session);
+  const cogsAccount = await resolveAccountByRole('COGS', session);
+  const inventoryAccount = await resolveAccountByRole('INVENTORY', session);
+
+  if (!receivableAccount || !revenueAccount || !cogsAccount || !inventoryAccount) {
+    throw new Error('Essential accounting accounts (Receivable, Revenue, COGS, Inventory) are missing in Chart of Accounts!');
+  }
+
+  const subTotalVal = Number(saleDoc.subTotal || 0);
+  const taxVal = Number(saleDoc.tax || 0);
+  let deliveryVal = Number(saleDoc.deliveryCharges || 0);
+  const discountVal = Number(saleDoc.discount || 0);
+  const grandTotalVal = Number(saleDoc.grandTotal || 0);
+
+  if (deliveryVal === 0) {
+    const calculatedExtras = subTotalVal + taxVal - discountVal;
+    if (grandTotalVal > calculatedExtras) {
+      deliveryVal = Number((grandTotalVal - calculatedExtras).toFixed(2));
+    }
+  }
+
+  const journalLines = await buildSaleJournalLines({
+    settlementAccountId: receivableAccount._id,
+    revenueAccountId: revenueAccount._id,
+    cogsAccountId: cogsAccount._id,
+    inventoryAccountId: inventoryAccount._id,
+    grandTotal: grandTotalVal,
+    subTotal: subTotalVal,
+    totalCOGS,
+    taxVal,
+    deliveryVal,
+    discountVal,
+    session
+  });
+
+  await postToLedger({
+    date: new Date(),
+    description: `Credit Sale Approved - Invoice #${saleDoc.invoiceNumber}`,
+    referenceType: 'CREDIT_SALE',
+    referenceId: saleDoc._id,
+    lines: journalLines
+  }, session);
+
+  return true;
+};
 
 export const createSale = async (req, res) => {
   const session = await mongoose.startSession();
@@ -27,10 +145,16 @@ export const createSale = async (req, res) => {
 
     let { deliveryCharges } = req.body;
 
-    if (!items || items.length === 0) {
+    if (!items || !Array.isArray(items) || items.length === 0) {
       await session.abortTransaction();
       session.endSession();
       return res.status(400).json({ message: 'Items are missing!' });
+    }
+
+    if (['void', 'cancelled', 'rejected'].includes(status)) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ message: `Cannot create a new sale directly in '${status}' status.` });
     }
 
     const computedGrandTotal = Number(grandTotal) || 0;
@@ -93,7 +217,8 @@ export const createSale = async (req, res) => {
         ? 'Credit'
         : 'Cash',
       type: type || 'pos',
-      status: currentStatus
+      status: currentStatus,
+      createdBy: req.user?._id || null
     });
 
     const savedSale = await newSale.save({ session });
@@ -101,8 +226,12 @@ export const createSale = async (req, res) => {
     let totalCOGS = 0;
 
     for (const item of items) {
-      const qty = Number(item.quantity) || 0;
+      const qty = Number(item.quantity);
       const price = Number(item.price) || 0;
+
+      if (!item.productId || !isValidObjectId(item.productId) || Number.isNaN(qty) || qty <= 0) {
+        throw new Error('Each sale item must have a valid productId and positive quantity.');
+      }
 
       const productDoc = await Product.findById(item.productId).session(session);
       if (!productDoc) {
@@ -148,33 +277,19 @@ export const createSale = async (req, res) => {
         throw new Error('Essential accounting accounts (Revenue, COGS, Inventory) are missing in Chart of Accounts!');
       }
 
-      const journalLines = [
-        { accountId: settlementAccount._id, debit: computedGrandTotal, credit: 0 },
-        { accountId: revenueAccount._id, debit: 0, credit: subTotalVal },
-        { accountId: cogsAccount._id, debit: totalCOGS, credit: 0 },
-        { accountId: inventoryAccount._id, debit: 0, credit: totalCOGS }
-      ];
-
-      if (taxVal > 0) {
-        const taxAccount = await resolveAccountByRole('TAX', session);
-        if (taxAccount) {
-          journalLines.push({ accountId: taxAccount._id, debit: 0, credit: taxVal });
-        }
-      }
-
-      if (deliveryVal > 0) {
-        const deliveryAccount = await resolveAccountByRole('DELIVERY', session);
-        if (deliveryAccount) {
-          journalLines.push({ accountId: deliveryAccount._id, debit: 0, credit: deliveryVal });
-        }
-      }
-
-      if (discountVal > 0) {
-        const discountAccount = await resolveAccountByRole('DISCOUNT', session);
-        if (discountAccount) {
-          journalLines.push({ accountId: discountAccount._id, debit: discountVal, credit: 0 });
-        }
-      }
+      const journalLines = await buildSaleJournalLines({
+        settlementAccountId: settlementAccount._id,
+        revenueAccountId: revenueAccount._id,
+        cogsAccountId: cogsAccount._id,
+        inventoryAccountId: inventoryAccount._id,
+        grandTotal: computedGrandTotal,
+        subTotal: subTotalVal,
+        totalCOGS,
+        taxVal,
+        deliveryVal,
+        discountVal,
+        session
+      });
 
       await postToLedger({
         date: new Date(),
@@ -210,8 +325,22 @@ export const createSale = async (req, res) => {
 
 export const getAllSales = async (req, res) => {
   try {
-    const sales = await Sale.find().sort({ createdAt: -1 });
-    return res.status(200).json(sales);
+    const { enabled, page, limit, skip } = parsePagination(req.query);
+    if (!enabled) {
+      const sales = await Sale.find().sort({ createdAt: -1 });
+      return res.status(200).json(sales);
+    }
+
+    const [sales, total] = await Promise.all([
+      Sale.find().sort({ createdAt: -1 }).skip(skip).limit(limit),
+      Sale.countDocuments()
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: sales,
+      pagination: buildPaginationMeta(total, page, limit)
+    });
   } catch (err) {
     return res.status(500).json({ error: 'Errors While Fetching Sales Data' });
   }
@@ -224,6 +353,19 @@ export const updateSaleStatus = async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
+    const allowedStatuses = ['paid', 'pending', 'approved', 'rejected', 'hold', 'void', 'cancelled'];
+
+    if (!isValidObjectId(id)) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ message: 'Invalid Sale ID format!' });
+    }
+
+    if (!status || !allowedStatuses.includes(status)) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ message: 'Invalid sale status!' });
+    }
 
     const currentSale = await Sale.findById(id).session(session);
     if (!currentSale) {
@@ -232,84 +374,75 @@ export const updateSaleStatus = async (req, res) => {
       return res.status(404).json({ message: 'Sale invoice nahi mili!' });
     }
 
+    const reversalStatuses = ['rejected', 'void', 'cancelled'];
+    if (reversalStatuses.includes(currentSale.status)) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ message: `Invoice is already ${currentSale.status} and cannot be modified.` });
+    }
+
     if (currentSale.status === 'approved' && status === 'approved') {
       await session.abortTransaction();
       session.endSession();
       return res.status(400).json({ message: 'Invoice is already approved!' });
     }
 
+    if (reversalStatuses.includes(status)) {
+      const saleTxns = await Transaction.find({ saleId: currentSale._id, type: 'SALE' }).session(session);
+      for (const txn of saleTxns) {
+        if (txn.product && Number(txn.quantity || 0) > 0) {
+          await Product.findByIdAndUpdate(
+            txn.product,
+            { $inc: { stock: Number(txn.quantity) } },
+            { session }
+          );
+        }
+      }
+
+      const remainingDue = Number(currentSale.remainingAmount || 0);
+      if (currentSale.customer && remainingDue > 0) {
+        await Customer.findByIdAndUpdate(
+          currentSale.customer,
+          { $inc: { balance: -remainingDue } },
+          { session }
+        );
+      }
+
+      await Transaction.deleteMany({ saleId: currentSale._id }).session(session);
+      await JournalEntry.deleteMany({ referenceId: currentSale._id }).session(session);
+
+      const updatedSale = await Sale.findByIdAndUpdate(
+        id,
+        {
+          status,
+          paidAmount: 0,
+          remainingAmount: 0,
+          paymentStatus: 'Unpaid'
+        },
+        { new: true, session }
+      );
+
+      await session.commitTransaction();
+      session.endSession();
+      return res.status(200).json({
+        message: `Sale ${status} and linked stock, balance, and ledger entries reversed.`,
+        updatedSale
+      });
+    }
+
+    const updatePayload = { status };
+    if (status === 'approved' && req.user?._id) {
+      updatePayload.approvedBy = req.user._id;
+    }
+
     const updatedSale = await Sale.findByIdAndUpdate(
       id,
-      { status },
+      updatePayload,
       { new: true, session }
     );
 
     if (status === 'approved' && updatedSale.paymentMethod === 'Credit') {
-      const stockTransactions = await Transaction.find({ saleId: updatedSale._id }).session(session);
-      let totalCOGS = 0;
-
-      for (const trans of stockTransactions) {
-        const prod = await Product.findById(trans.product).session(session);
-        if (prod) totalCOGS += Number(prod.costPrice || 0) * Number(trans.quantity || 0);
-      }
-
-      const receivableAccount = await resolveAccountByRole('RECEIVABLE', session);
-      const revenueAccount = await resolveAccountByRole('REVENUE', session);
-      const cogsAccount = await resolveAccountByRole('COGS', session);
-      const inventoryAccount = await resolveAccountByRole('INVENTORY', session);
-
-      if (!receivableAccount || !revenueAccount || !cogsAccount || !inventoryAccount) {
-        throw new Error('Essential accounting accounts (Receivable, Revenue, COGS, Inventory) are missing in Chart of Accounts!');
-      }
-
-      const subTotalVal = Number(updatedSale.subTotal || 0);
-      const taxVal = Number(updatedSale.tax || 0);
-      let deliveryVal = Number(updatedSale.deliveryCharges || 0);
-      const discountVal = Number(updatedSale.discount || 0);
-      const grandTotalVal = Number(updatedSale.grandTotal || 0);
-
-      if (deliveryVal === 0) {
-        const calculatedExtras = subTotalVal + taxVal - discountVal;
-        if (grandTotalVal > calculatedExtras) {
-          deliveryVal = Number((grandTotalVal - calculatedExtras).toFixed(2));
-        }
-      }
-
-      const journalLines = [
-        { accountId: receivableAccount._id, debit: grandTotalVal, credit: 0 },
-        { accountId: revenueAccount._id, debit: 0, credit: subTotalVal },
-        { accountId: cogsAccount._id, debit: totalCOGS, credit: 0 },
-        { accountId: inventoryAccount._id, debit: 0, credit: totalCOGS }
-      ];
-
-      if (taxVal > 0) {
-        const taxAccount = await resolveAccountByRole('TAX', session);
-        if (taxAccount) {
-          journalLines.push({ accountId: taxAccount._id, debit: 0, credit: taxVal });
-        }
-      }
-
-      if (deliveryVal > 0) {
-        const deliveryAccount = await resolveAccountByRole('DELIVERY', session);
-        if (deliveryAccount) {
-          journalLines.push({ accountId: deliveryAccount._id, debit: 0, credit: deliveryVal });
-        }
-      }
-
-      if (discountVal > 0) {
-        const discountAccount = await resolveAccountByRole('DISCOUNT', session);
-        if (discountAccount) {
-          journalLines.push({ accountId: discountAccount._id, debit: discountVal, credit: 0 });
-        }
-      }
-
-      await postToLedger({
-        date: new Date(),
-        description: `Credit Sale Approved - Invoice #${updatedSale.invoiceNumber}`,
-        referenceType: 'CREDIT_SALE',
-        referenceId: updatedSale._id,
-        lines: journalLines
-      }, session);
+      await postCreditSaleLedgerIfMissing(updatedSale, session);
     }
 
     await session.commitTransaction();
@@ -334,6 +467,7 @@ export const getUnpaidSalesByCustomer = async (req, res) => {
 
     const unpaidSales = await Sale.find({
       customer: customerId,
+      status: { $nin: ['void', 'cancelled', 'rejected'] },
       $or: [
         { status: 'pending' },
         { remainingAmount: { $gt: 0 } }

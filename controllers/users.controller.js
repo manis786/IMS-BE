@@ -1,3 +1,4 @@
+import mongoose from "mongoose"
 import configs from "../config/config.js"
 import { generateOtp } from "../libs/generateOTP.js"
 import transporter from "../libs/mailTransportter.js"
@@ -9,16 +10,23 @@ import bcrypt from "bcryptjs"
 const registerUser = async (req, res) => {
     try {
         const { userName, name, email, password, role, branch, phone } = req.body;
-        const salt = await bcrypt.genSalt(8)
+        if (!email || !password || String(password).length < 6) {
+            return errorRes(res, 400, "Valid email and password (min 6 chars) are required!", null);
+        }
+
+        const isPublicSignup = req.path === "/register" || req.originalUrl?.includes("/register");
+        const assignedRole = isPublicSignup ? 'CASHIER' : (role || 'CASHIER');
+
+        const salt = await bcrypt.genSalt(10)
         const OTP = generateOtp()
-        const hashedPassword = await bcrypt.hash(password || 'User@123', salt);
+        const hashedPassword = await bcrypt.hash(password, salt);
         
         const newUser = await Users.create({
             userName: userName || email?.split('@')[0] || `user_${Date.now()}`,
             name: name || userName || '',
             email,
             password: hashedPassword,
-            role: role || 'CASHIER',
+            role: assignedRole,
             branch: branch || 'Karachi HQ',
             phone: phone || '',
             isActive: true,
@@ -40,18 +48,22 @@ const registerUser = async (req, res) => {
             console.warn("Mail sending skipped:", mailErr.message);
         }
 
-        successRes(res, 200, true, "User created successfully!", newUser);
+        const safeUser = newUser.toObject();
+        delete safeUser.password;
+        delete safeUser.otp;
+
+        successRes(res, 201, "User created successfully!", safeUser);
     } catch (error) {
-        errorRes(res, 400, false, error.message || "Something went wrong, please try later!", null);
+        errorRes(res, 400, error.message || "Something went wrong, please try later!", null);
     }
 };
 
 const getAllUser = async (req, res) => {
     try {
-        const response = await Users.find().select("-password").sort({ createdAt: -1 });
-        successRes(res, 200, true, "Users Fetched", response);
+        const response = await Users.find().select("-password -otp").sort({ createdAt: -1 });
+        successRes(res, 200, "Users Fetched", response);
     } catch (error) {
-        errorRes(res, 400, false, "Error While Getting Users from Database", null);
+        errorRes(res, 400, "Error While Getting Users from Database", null);
     }
 };
 
@@ -60,21 +72,21 @@ const verifyOTP = async (req, res) => {
         const email = req.body?.email || req.query?.email;
         const otp = req.body?.otp || req.query?.otp;
         if (!email || !otp) {
-            return errorRes(res, 400, false, "Email and OTP are required!", null);
+            return errorRes(res, 400, "Email and OTP are required!", null);
         }
         const user = await Users.findOne({ email });
         if (!user) {
-            return errorRes(res, 404, false, "User not Found with this Email!", null);
+            return errorRes(res, 404, "User not Found with this Email!", null);
         }
         if (String(user.otp) !== String(otp)) {
-            return errorRes(res, 400, false, "Invalid OTP ! Verification Failed.", null);
+            return errorRes(res, 400, "Invalid OTP ! Verification Failed.", null);
         }
         user.isActive = true;
         user.otp = null;
         await user.save();
-        return successRes(res, 200, true, "Email Verified Successfully! You can Login with Your Email", null);
+        return successRes(res, 200, "Email Verified Successfully! You can Login with Your Email", null);
     } catch (error) {
-        return errorRes(res, 500, false, error.message || "Something went wrong during Verification!", null);
+        return errorRes(res, 500, error.message || "Something went wrong during Verification!", null);
     }
 };
 
@@ -88,6 +100,10 @@ const loginUser = async (req, res) => {
         const user = await Users.findOne({ email });
         if (!user) {
             return res.status(400).json({ success: false, message: "User not found" });
+        }
+
+        if (!user.isActive) {
+            return res.status(403).json({ success: false, message: "Account is deactivated. Please contact admin." });
         }
 
         const isMatched = await bcrypt.compare(password, user.password);
@@ -124,15 +140,31 @@ const loginUser = async (req, res) => {
 const updateUser = async (req, res) => {
     try {
         const { id } = req.params;
-        const updateData = { ...req.body };
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid user ID" });
+        }
+
+        const allowedFields = ['userName', 'name', 'email', 'role', 'branch', 'phone', 'isActive', 'password'];
+        const updateData = {};
+        for (const key of allowedFields) {
+            if (req.body[key] !== undefined) {
+                updateData[key] = req.body[key];
+            }
+        }
         
         // Agar password update ho raha hai toh usko hash karein
         if (updateData.password) {
-            const salt = await bcrypt.genSalt(8);
+            if (String(updateData.password).length < 6) {
+                return res.status(400).json({ success: false, message: "Password must be at least 6 characters" });
+            }
+            const salt = await bcrypt.genSalt(10);
             updateData.password = await bcrypt.hash(updateData.password, salt);
         }
 
-        const updated = await Users.findByIdAndUpdate(id, updateData, { new: true }).select("-password");
+        const updated = await Users.findByIdAndUpdate(id, updateData, {
+            new: true,
+            runValidators: true
+        }).select("-password -otp");
         if (!updated) return res.status(404).json({ success: false, message: "User not found" });
         return res.status(200).json({ success: true, data: updated });
     } catch (error) {
@@ -143,6 +175,9 @@ const updateUser = async (req, res) => {
 const deleteUser = async (req, res) => {
     try {
         const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid user ID" });
+        }
         const deleted = await Users.findByIdAndDelete(id);
         if (!deleted) return res.status(404).json({ success: false, message: "User not found" });
         return res.status(200).json({ success: true, message: "User deleted successfully" });
@@ -155,14 +190,14 @@ const resendOtp = async (req, res) => {
     try {
         const { email } = req.body;
         if (!email) {
-            return errorRes(res, 400, false, "User not Found", null);
+            return errorRes(res, 400, "Email is required", null);
         }
         const user = await Users.findOne({ email });
         if (!user) {
-            return errorRes(res, 400, false, "User Not Found", null);
+            return errorRes(res, 404, "User Not Found", null);
         }
         if (user.isActive) {
-            return errorRes(res, 400, false, "This User is Already Verified , Please Login", null);
+            return errorRes(res, 400, "This User is Already Verified , Please Login", null);
         }
         const newOTP = generateOtp();
         user.otp = newOTP;
@@ -181,9 +216,9 @@ const resendOtp = async (req, res) => {
             console.warn("Mail send skipped:", mailErr.message);
         }
 
-        successRes(res, 200, true, "OTP Resend, Please Check your Email");
+        successRes(res, 200, "OTP Resend, Please Check your Email", null);
     } catch (error) {
-        errorRes(res, 400, false, error.message || "Error Occurred", null);
+        errorRes(res, 400, error.message || "Error Occurred", null);
     }
 };
 

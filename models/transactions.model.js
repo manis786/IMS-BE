@@ -36,6 +36,11 @@ const transactionSchema = new mongoose.Schema({
     enum: ['CASH', 'BANK', 'CARD', 'CREDIT'],
     default: 'CASH'
   },
+  direction: {
+    type: String,
+    enum: ['IN', 'OUT', null],
+    default: null
+  },
   accountId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Account',
@@ -55,6 +60,14 @@ const transactionSchema = new mongoose.Schema({
 }, {
   timestamps: true
 });
+
+transactionSchema.index({ product: 1, createdAt: -1 });
+transactionSchema.index({ type: 1, createdAt: -1 });
+transactionSchema.index({ saleId: 1 });
+transactionSchema.index({ purchaseId: 1 });
+transactionSchema.index({ accountId: 1 });
+transactionSchema.index({ customer: 1 });
+transactionSchema.index({ supplier: 1 });
 
 const Transaction = mongoose.model('Transaction', transactionSchema);
 export default Transaction;

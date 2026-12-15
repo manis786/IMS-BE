@@ -43,4 +43,8 @@ JournalEntrySchema.pre('save', function () {
   }
 });
 
+JournalEntrySchema.index({ date: -1 });
+JournalEntrySchema.index({ referenceId: 1, referenceType: 1 });
+JournalEntrySchema.index({ 'lines.accountId': 1 });
+
 export default mongoose.model('JournalEntry', JournalEntrySchema, 'journals');

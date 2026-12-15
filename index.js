@@ -18,15 +18,33 @@ import paymentRoutes from './routes/payments.routes.js'
 import voucherRoutes from './routes/voucher.routes.js';
 import expensesRoutes from './routes/expenses.routes.js';
 import operationsReportsRoutes from './routes/operationsReports.routes.js';
+import { securityHeaders } from './middleware/security.middleware.js';
+import bankReconciliationRoutes from './routes/bankReconciliation.routes.js';
 
 const app = express()
 
+app.disable('x-powered-by')
+app.use(securityHeaders)
 app.use(cors())
 app.use(express.json())
 
-connectDB()
+// Ensure MongoDB connection is established before handling any /api request (serverless-safe)
+app.use('/api', async (req, res, next) => {
+    try {
+        await connectDB();
+        return next();
+    } catch (err) {
+        console.error('Database connection failed:', err.message);
+        return res.status(503).json({
+            success: false,
+            message: 'Database connection unavailable. Please try again shortly.'
+        });
+    }
+});
+
 // Routes
 app.use('/api/products', productRoutes);
+app.use('/api/bank-reconciliation', bankReconciliationRoutes);
 app.use('/api/categories', categoryRoutes);
 app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/purchases', purchaseroutes);
@@ -48,10 +66,25 @@ app.get('/', (req, res) => {
     res.send('API is running successfully!');
 });
 
+// Global error handler (malformed JSON, unhandled route errors)
+app.use((err, req, res, next) => {
+    if (res.headersSent) {
+        return next(err);
+    }
+    if (err?.type === 'entity.parse.failed') {
+        return res.status(400).json({ success: false, message: 'Invalid JSON request body.' });
+    }
+    console.error('Unhandled Express error:', err);
+    return res.status(err?.status || 500).json({
+        success: false,
+        message: err?.message || 'Internal server error'
+    });
+});
+
 // Server listener: Only listen locally, Vercel handles serverless execution automatically
 const PORT = config.PORT || 5000;
 
-if (process.env.NODE_ENV !== 'production') {
+if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {
     app.listen(PORT, () => {
         console.log(`Server Is UP and Running on PORT : ${PORT}`);
     });

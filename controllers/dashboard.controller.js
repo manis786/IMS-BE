@@ -103,16 +103,26 @@ export const getDashboardSummary = async (req, res) => {
         Purchase.find({}).lean(),
         Sale.find({}).populate('customer', 'name').lean(),
         Expense.find({}).lean(),
-        Transaction.find({}).lean()
+        Transaction.find({}, 'product type quantity totalAmount saleId createdAt').lean()
       ]);
 
     const { buckets: monthlyAnalytics, map: monthlyMap } = buildLast6MonthsBuckets();
     const { buckets: weeklySales, map: weeklyMap } = buildLast7DaysBuckets();
 
-    // Revenue & transactions from non-cancelled sales
+    const excludedSaleStatuses = new Set(['cancelled', 'void', 'rejected']);
+    const saleStatusMap = new Map();
+    const saleDateMap = new Map();
     for (const sale of sales) {
       const st = String(sale.status || '').toLowerCase();
-      if (st === 'cancelled' || st === 'void') continue;
+      const sId = String(sale._id);
+      saleStatusMap.set(sId, st);
+      saleDateMap.set(sId, sale.date || sale.createdAt);
+    }
+
+    // Revenue & transactions from active (non-cancelled/void/rejected) sales
+    for (const sale of sales) {
+      const st = String(sale.status || '').toLowerCase();
+      if (excludedSaleStatuses.has(st)) continue;
 
       const amount = Number(sale.grandTotal ?? sale.subTotal ?? 0);
       const mKey = toMonthKey(sale.date || sale.createdAt);
@@ -140,15 +150,11 @@ export const getDashboardSummary = async (req, res) => {
       }
     }
 
-    // Compute monthly profit (25% gross margin estimate minus expenses)
-    for (const m of monthlyAnalytics) {
-      const grossEst = Number(m.revenue || 0) * 0.25;
-      m.profit = Number((grossEst - Number(m.expenses || 0)).toFixed(2));
-    }
-
-    // Category distribution from sales items or product categories
-    const categoryTotals = {};
+    // Build product lookup maps (category & costPrice) and stock levels from Transactions
     const productCategoryMap = {};
+    const productCostMap = {};
+    const stockMap = new Map();
+
     for (const p of products) {
       const pId = String(p._id);
       const catName =
@@ -156,23 +162,61 @@ export const getDashboardSummary = async (req, res) => {
         (typeof p.category === 'string' && p.category) ||
         'General';
       productCategoryMap[pId] = catName;
+      productCostMap[pId] = Number(p.costPrice || 0);
     }
 
-    for (const sale of sales) {
-      const st = String(sale.status || '').toLowerCase();
-      if (st === 'cancelled' || st === 'void') continue;
+    const monthlyCogsMap = {};
+    const categoryTotals = {};
 
-      if (Array.isArray(sale.items) && sale.items.length > 0) {
-        for (const item of sale.items) {
-          const catName =
-            productCategoryMap[String(item.product || item.productId || '')] ||
-            item.categoryName ||
-            'General';
-          const lineTotal =
-            Number(item.total ?? item.subTotal ?? (Number(item.price || item.salePrice || 0) * Number(item.quantity || 1))) || 0;
+    for (const t of transactions) {
+      const pId = t.product ? String(t.product) : null;
+      const qty = Number(t.quantity || 0);
+
+      if (pId) {
+        const prev = stockMap.get(pId) || 0;
+        if (t.type === 'PURCHASE' || t.type === 'RETURN' || t.type === 'ADJUSTMENT') {
+          stockMap.set(pId, prev + qty);
+        } else if (t.type === 'SALE' || t.type === 'WASTAGE') {
+          stockMap.set(pId, prev - qty);
+        }
+      }
+
+      if (t.type === 'SALE') {
+        const linkedSaleId = t.saleId ? String(t.saleId) : null;
+        if (linkedSaleId && excludedSaleStatuses.has(saleStatusMap.get(linkedSaleId))) {
+          continue;
+        }
+
+        const txnDate = (linkedSaleId && saleDateMap.get(linkedSaleId)) || t.createdAt;
+        const mKey = toMonthKey(txnDate);
+        if (mKey && pId) {
+          monthlyCogsMap[mKey] = (monthlyCogsMap[mKey] || 0) + qty * (productCostMap[pId] || 0);
+        }
+
+        const catName = (pId && productCategoryMap[pId]) || 'General';
+        const lineTotal = Number(t.totalAmount || 0);
+        if (lineTotal > 0) {
           categoryTotals[catName] = (categoryTotals[catName] || 0) + lineTotal;
         }
-      } else {
+      } else if (t.type === 'RETURN' && pId) {
+        const mKey = toMonthKey(t.createdAt);
+        if (mKey) {
+          monthlyCogsMap[mKey] = (monthlyCogsMap[mKey] || 0) - qty * (productCostMap[pId] || 0);
+        }
+      }
+    }
+
+    // Compute actual monthly net profit = revenue - COGS - expenses
+    for (const m of monthlyAnalytics) {
+      const actualCogs = Number(monthlyCogsMap[m.month] || 0);
+      m.profit = Number((Number(m.revenue || 0) - actualCogs - Number(m.expenses || 0)).toFixed(2));
+    }
+
+    // Fallback if no SALE transactions had positive line amounts
+    if (Object.keys(categoryTotals).length === 0) {
+      for (const sale of sales) {
+        const st = String(sale.status || '').toLowerCase();
+        if (excludedSaleStatuses.has(st)) continue;
         const fallbackCat =
           products.length === 1 ? productCategoryMap[String(products[0]._id)] : 'General';
         const amount = Number(sale.grandTotal ?? sale.subTotal ?? 0);
@@ -187,11 +231,11 @@ export const getDashboardSummary = async (req, res) => {
       color: categoryPalette[idx % categoryPalette.length]
     }));
 
-    // Payment method share from sales
+    // Payment method share from active sales
     const paymentTotals = {};
     for (const sale of sales) {
       const st = String(sale.status || '').toLowerCase();
-      if (st === 'cancelled' || st === 'void') continue;
+      if (excludedSaleStatuses.has(st)) continue;
       const method = sale.paymentMethod || 'Cash';
       const amt = Number(sale.paidAmount ?? sale.grandTotal ?? sale.subTotal ?? 0);
       paymentTotals[method] = (paymentTotals[method] || 0) + amt;
@@ -201,6 +245,7 @@ export const getDashboardSummary = async (req, res) => {
       Cash: '#10b981',
       Card: '#3b82f6',
       Bank: '#8b5cf6',
+      Mobile: '#06b6d4',
       Credit: '#f59e0b'
     };
     const paymentMethodShare = Object.entries(paymentTotals).map(([name, value], idx) => ({
@@ -209,13 +254,14 @@ export const getDashboardSummary = async (req, res) => {
       color: paymentPalette[name] || categoryPalette[idx % categoryPalette.length]
     }));
 
-    // Stock levels breakdown
+    // Stock levels breakdown (using Transaction-derived stock with Product.stock fallback)
     let inStock = 0;
     let lowStock = 0;
     let outOfStock = 0;
 
-    for (const p of products) {
-      const qty = Number(p.stock ?? p.quantity ?? 0);
+    const enrichedProducts = products.map((p) => {
+      const idStr = String(p._id);
+      const qty = stockMap.has(idStr) ? stockMap.get(idStr) : Number(p.stock ?? p.quantity ?? 0);
       const minSt = Number(p.minStock ?? 10);
       if (qty <= 0) {
         outOfStock += 1;
@@ -224,7 +270,8 @@ export const getDashboardSummary = async (req, res) => {
       } else {
         inStock += 1;
       }
-    }
+      return { ...p, stock: qty };
+    });
 
     const stockLevels = [
       { name: 'In Stock', value: inStock, color: '#10b981' },
@@ -257,7 +304,7 @@ export const getDashboardSummary = async (req, res) => {
     }));
 
     return res.status(200).json({
-      products,
+      products: enrichedProducts,
       customers,
       suppliers,
       purchases,

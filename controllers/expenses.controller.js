@@ -5,13 +5,28 @@ import Transaction from '../models/transactions.model.js';
 import { postToLedger } from '../libs/journalHelper.js';
 import { resolvePaymentAccount } from '../libs/paymentAccountResolver.js';
 import JournalEntry from '../models/journal.model.js';
+import { parsePagination, buildPaginationMeta } from '../libs/pagination.js';
 
 const escapeRegex = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export const getAllExpenses = async (req, res) => {
   try {
-    const expenses = await Expense.find().sort({ createdAt: -1 });
-    return res.status(200).json({ success: true, data: expenses });
+    const { enabled, page, limit, skip } = parsePagination(req.query);
+    if (!enabled) {
+      const expenses = await Expense.find().sort({ createdAt: -1 });
+      return res.status(200).json({ success: true, data: expenses });
+    }
+
+    const [expenses, total] = await Promise.all([
+      Expense.find().sort({ createdAt: -1 }).skip(skip).limit(limit),
+      Expense.countDocuments()
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: expenses,
+      pagination: buildPaginationMeta(total, page, limit)
+    });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -51,18 +66,25 @@ export const createExpense = async (req, res) => {
       paymentMethod: normalizedMethod,
       status: status || 'Paid',
       branch: branch || 'Karachi HQ',
-      description: description || ''
+      description: description || '',
+      createdBy: req.user?._id || null
     });
 
     const savedExpense = await newExpense.save({ session });
 
     if (savedExpense.status === 'Paid') {
-      const expenseAccount = await Account.findOne({
-        $or: [
-          { name: { $regex: new RegExp(escapeRegex(category), 'i') }, isGroup: false },
-          { type: 'Expense', isGroup: false }
-        ]
+      let expenseAccount = await Account.findOne({
+        name: { $regex: new RegExp(escapeRegex(category), 'i') },
+        type: 'Expense',
+        isGroup: false
       }).session(session);
+
+      if (!expenseAccount) {
+        expenseAccount = await Account.findOne({
+          type: 'Expense',
+          isGroup: false
+        }).session(session);
+      }
 
       if (!paymentAccount || !expenseAccount) {
         throw new Error('Mapped payment account or Expense account is missing in Chart of Accounts!');
@@ -107,16 +129,44 @@ export const createExpense = async (req, res) => {
 };
 
 export const deleteExpense = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
   try {
     const { id } = req.params;
-    const deleted = await Expense.findByIdAndDelete(id);
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({ success: false, message: 'Invalid Expense ID format' });
+    }
 
+    const deleted = await Expense.findByIdAndDelete(id).session(session);
     if (!deleted) {
+      await session.abortTransaction();
+      session.endSession();
       return res.status(404).json({ success: false, message: 'Expense not found' });
     }
 
-    return res.status(200).json({ success: true, message: 'Expense deleted successfully' });
+    await JournalEntry.deleteMany({
+      referenceType: 'EXPENSE',
+      referenceId: deleted._id
+    }).session(session);
+
+    await Transaction.deleteMany({
+      type: 'EXPENSE',
+      refId: `EXP-${String(deleted._id).slice(-6)}`
+    }).session(session);
+
+    await session.commitTransaction();
+    session.endSession();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Expense and linked transaction/ledger entries deleted successfully'
+    });
   } catch (error) {
+    await session.abortTransaction();
+    session.endSession();
     return res.status(500).json({ success: false, message: error.message });
   }
 };

@@ -45,9 +45,10 @@ export const getProfitAndLoss = async (req, res) => {
       }
     }
 
-    // Fetch Revenue & Expense accounts ordered by code
+    // Fetch posting Revenue & Expense accounts ordered by code (exclude group headers)
     const accounts = await Account.find({
-      type: { $in: ['Revenue', 'Income', 'Expense'] }
+      type: { $in: ['Revenue', 'Income', 'Expense'] },
+      isGroup: false
     })
       .sort({ code: 1 })
       .lean();

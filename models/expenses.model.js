@@ -23,7 +23,7 @@ const expenseSchema = new mongoose.Schema({
   },
   paymentMethod: { 
     type: String, 
-    enum: ['Cash', 'Bank Transfer', 'Credit Card', 'Cheque'], 
+    trim: true,
     default: 'Cash' 
   },
   status: { 
@@ -38,8 +38,17 @@ const expenseSchema = new mongoose.Schema({
   description: { 
     type: String, 
     default: '' 
+  },
+  createdBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Users',
+    default: null
   }
 }, { timestamps: true });
+
+expenseSchema.index({ date: -1 });
+expenseSchema.index({ createdAt: -1 });
+expenseSchema.index({ paymentMethod: 1, status: 1 });
 
 const Expense = mongoose.model('Expense', expenseSchema);
 export default Expense;
