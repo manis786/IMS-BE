@@ -2,12 +2,12 @@ import mongoose from 'mongoose';
 
 const clearedItemSchema = new mongoose.Schema(
   {
-    itemKey: { type: String, required: true, trim: true },
-    sourceType: { type: String, enum: ['JOURNAL', 'TRANSACTION'], required: true },
-    referenceId: { type: String, required: true, trim: true },
-    date: { type: Date, required: true },
-    description: { type: String, default: '', trim: true },
-    amount: { type: Number, required: true }, // positive = inflow/debit, negative = outflow/credit
+    itemKey: { type: String, required: true },
+    sourceType: { type: String, default: 'JOURNAL' },
+    referenceId: { type: String, default: '' },
+    date: { type: Date, default: Date.now },
+    description: { type: String, default: '' },
+    amount: { type: Number, default: 0 },
     clearedAt: { type: Date, default: Date.now }
   },
   { _id: false }
@@ -23,23 +23,28 @@ const bankReconciliationSchema = new mongoose.Schema(
     },
     statementDate: {
       type: Date,
-      required: true
+      required: true,
+      default: Date.now
     },
     statementBalance: {
       type: Number,
-      required: true
+      required: true,
+      default: 0
     },
     bookBalance: {
       type: Number,
-      required: true
+      required: true,
+      default: 0
     },
     clearedBalance: {
       type: Number,
-      required: true
+      required: true,
+      default: 0
     },
     difference: {
       type: Number,
-      required: true
+      required: true,
+      default: 0
     },
     status: {
       type: String,
@@ -48,16 +53,18 @@ const bankReconciliationSchema = new mongoose.Schema(
     },
     notes: {
       type: String,
-      default: '',
-      trim: true
+      default: ''
     },
-    clearedItems: [clearedItemSchema]
+    clearedItems: {
+      type: [clearedItemSchema],
+      default: []
+    }
   },
   { timestamps: true }
 );
 
-bankReconciliationSchema.index({ accountId: 1, statementDate: -1 });
-
-const BankReconciliation = mongoose.model('BankReconciliation', bankReconciliationSchema);
+const BankReconciliation =
+  mongoose.models.BankReconciliation ||
+  mongoose.model('BankReconciliation', bankReconciliationSchema);
 
 export default BankReconciliation;

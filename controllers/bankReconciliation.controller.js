@@ -2,7 +2,20 @@ import mongoose from 'mongoose';
 import Account from '../models/accounts.model.js';
 import JournalEntry from '../models/journal.model.js';
 import Transaction from '../models/transactions.model.js';
-import BankReconciliation from '../models/bankReconciliation.model.js';
+import * as BankReconModule from '../models/bankReconciliation.model.js';
+
+const BankReconciliation =
+  BankReconModule?.default ||
+  BankReconModule?.BankReconciliation ||
+  (mongoose.models && mongoose.models.BankReconciliation) ||
+  null;
+
+const toObjectId = (id) => {
+  if (!id) return null;
+  if (id instanceof mongoose.Types.ObjectId) return id;
+  const str = String(id);
+  return mongoose.Types.ObjectId.isValid(str) ? new mongoose.Types.ObjectId(str) : null;
+};
 
 const isBankLikeAccount = (acc) => {
   if (!acc || acc.isGroup) return false;
@@ -24,29 +37,43 @@ const isBankLikeAccount = (acc) => {
 };
 
 const computeAccountLedgerItems = async (accountId) => {
-  const objId = new mongoose.Types.ObjectId(accountId);
+  const objId = toObjectId(accountId);
+  if (!objId) {
+    return { bookBalance: 0, items: [] };
+  }
+  const accountIdStr = String(objId);
 
   const journals = await JournalEntry.find({ 'lines.accountId': objId })
-    .sort({ date: -1, createdAt: -1 })
+    .sort({ date: -1, _id: -1 })
     .lean();
 
   const items = [];
+  const postedRefIds = new Set();
+  const journalSignatures = new Set();
   let bookBalance = 0;
 
-  for (const je of journals) {
+  for (const je of journals || []) {
+    if (je._id) postedRefIds.add(String(je._id));
+    if (je.referenceId) postedRefIds.add(String(je.referenceId));
+
     for (const line of je.lines || []) {
-      if (String(line.accountId) !== String(accountId)) continue;
+      if (String(line.accountId) !== accountIdStr) continue;
       const debit = Number(line.debit || 0);
       const credit = Number(line.credit || 0);
       const net = debit - credit;
       bookBalance += net;
 
+      const dayKey = new Date(je.date || je.createdAt || Date.now())
+        .toISOString()
+        .slice(0, 10);
+      journalSignatures.add(`${dayKey}_${Math.abs(net).toFixed(2)}_${net >= 0 ? 'DR' : 'CR'}`);
+
       items.push({
-        itemKey: `je_${je._id}_${line._id}`,
+        itemKey: `je_${je._id}_${line._id || ''}`,
         sourceType: 'JOURNAL',
-        referenceId: String(je._id),
+        referenceId: String(je.referenceId || je._id),
         referenceType: je.referenceType || 'MANUAL',
-        date: je.date || je.createdAt,
+        date: je.date || je.createdAt || new Date(),
         description: je.description || je.referenceType || 'Journal Entry',
         debit,
         credit,
@@ -55,20 +82,38 @@ const computeAccountLedgerItems = async (accountId) => {
     }
   }
 
-  // Include standalone bank transactions if no journal entry exists for that refId
-  const journalRefSet = new Set(items.map((i) => String(i.referenceId)));
   const txns = await Transaction.find({
     $or: [{ accountId: objId }, { paymentBucket: 'BANK', accountId: null }]
   })
-    .sort({ createdAt: -1 })
+    .sort({ _id: -1 })
     .lean();
 
-  for (const tx of txns) {
-    if (tx.accountId && String(tx.accountId) !== String(accountId)) continue;
-    if (tx.refId && journalRefSet.has(String(tx.refId))) continue;
+  for (const tx of txns || []) {
+    if (tx.accountId && String(tx.accountId) !== accountIdStr) continue;
 
-    const amt = Number(tx.totalAmount || 0);
-    const signedAmt = tx.direction === 'OUT' ? -Math.abs(amt) : Math.abs(amt);
+    const txIdStr = String(tx._id);
+    const txRefStr = tx.refId ? String(tx.refId) : '';
+    const amt = Math.abs(Number(tx.totalAmount || 0));
+    const isOutgoing =
+      tx.direction === 'OUT' ||
+      tx.type === 'PAY_SUPPLIER' ||
+      tx.type === 'EXPENSE' ||
+      tx.type === 'WITHDRAWAL';
+    const signedAmt = isOutgoing ? -amt : amt;
+
+    const dayKey = new Date(tx.date || tx.createdAt || Date.now())
+      .toISOString()
+      .slice(0, 10);
+    const sig = `${dayKey}_${amt.toFixed(2)}_${signedAmt >= 0 ? 'DR' : 'CR'}`;
+
+    if (
+      postedRefIds.has(txIdStr) ||
+      (txRefStr && postedRefIds.has(txRefStr)) ||
+      journalSignatures.has(sig)
+    ) {
+      continue;
+    }
+
     bookBalance += signedAmt;
 
     items.push({
@@ -76,7 +121,7 @@ const computeAccountLedgerItems = async (accountId) => {
       sourceType: 'TRANSACTION',
       referenceId: tx.refId || String(tx._id),
       referenceType: tx.type || 'TRANSACTION',
-      date: tx.createdAt,
+      date: tx.date || tx.createdAt || new Date(),
       description: tx.notes || tx.type || 'Bank Transaction',
       debit: signedAmt > 0 ? signedAmt : 0,
       credit: signedAmt < 0 ? Math.abs(signedAmt) : 0,
@@ -86,26 +131,33 @@ const computeAccountLedgerItems = async (accountId) => {
 
   items.sort((a, b) => new Date(b.date) - new Date(a.date));
 
+  console.log(`[BankRecon] Account ${accountIdStr}: journals=${journals.length}, txns=${txns.length}, items=${items.length}, bookBalance=${bookBalance.toFixed(2)}`);
+
   return {
     bookBalance: Number(bookBalance.toFixed(2)),
     items
   };
 };
 
+
 export const getBankAccountsSummary = async (req, res) => {
   try {
     const allAccounts = await Account.find({ isGroup: false }).sort({ code: 1, name: 1 }).lean();
-    const bankAccounts = allAccounts.filter(isBankLikeAccount);
-    const candidateAccounts = bankAccounts.length > 0 ? bankAccounts : allAccounts.filter((a) => a.type === 'Asset');
+    const bankAccounts = (allAccounts || []).filter(isBankLikeAccount);
+    const candidateAccounts =
+      bankAccounts.length > 0 ? bankAccounts : (allAccounts || []).filter((a) => a.type === 'Asset');
 
-    const latestRecons = await BankReconciliation.find({
-      accountId: { $in: candidateAccounts.map((a) => a._id) }
-    })
-      .sort({ statementDate: -1, createdAt: -1 })
-      .lean();
+    const latestRecons =
+      candidateAccounts.length && typeof BankReconciliation?.find === 'function'
+        ? await BankReconciliation.find({
+            accountId: { $in: candidateAccounts.map((a) => a._id) }
+          })
+            .sort({ statementDate: -1, _id: -1 })
+            .lean()
+        : [];
 
     const latestByAccount = new Map();
-    for (const rec of latestRecons) {
+    for (const rec of latestRecons || []) {
       const key = String(rec.accountId);
       if (!latestByAccount.has(key)) {
         latestByAccount.set(key, rec);
@@ -121,7 +173,8 @@ export const getBankAccountsSummary = async (req, res) => {
 
       const bankBalance = lastRec ? Number(lastRec.statementBalance) : bookBalance;
       const diff = Number((bankBalance - bookBalance).toFixed(2));
-      const isReconciled = lastRec?.status === 'Reconciled' && Math.abs(diff) <= 0.01 && pendingCount === 0;
+      const isReconciled =
+        lastRec?.status === 'Reconciled' && Math.abs(diff) <= 0.01 && pendingCount === 0;
 
       summaryList.push({
         _id: acc._id,
@@ -143,6 +196,7 @@ export const getBankAccountsSummary = async (req, res) => {
       data: summaryList
     });
   } catch (error) {
+    console.error('[getBankAccountsSummary] 500 Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -150,21 +204,25 @@ export const getBankAccountsSummary = async (req, res) => {
 export const getReconciliationWorkspace = async (req, res) => {
   try {
     const { accountId } = req.params;
-    if (!mongoose.Types.ObjectId.isValid(accountId)) {
+    const objId = toObjectId(accountId);
+    if (!objId) {
       return res.status(400).json({ success: false, message: 'Invalid Account ID.' });
     }
 
-    const account = await Account.findById(accountId).lean();
+    const account = await Account.findById(objId).lean();
     if (!account) {
       return res.status(404).json({ success: false, message: 'Account not found.' });
     }
 
-    const { bookBalance, items } = await computeAccountLedgerItems(accountId);
+    const { bookBalance, items } = await computeAccountLedgerItems(objId);
 
-    const history = await BankReconciliation.find({ accountId })
-      .sort({ statementDate: -1, createdAt: -1 })
-      .limit(10)
-      .lean();
+    const history =
+      typeof BankReconciliation?.find === 'function'
+        ? await BankReconciliation.find({ accountId: objId })
+            .sort({ statementDate: -1, _id: -1 })
+            .limit(10)
+            .lean()
+        : [];
 
     const activeRecord = history[0] || null;
     const clearedMap = new Map((activeRecord?.clearedItems || []).map((c) => [c.itemKey, c]));
@@ -200,12 +258,20 @@ export const getReconciliationWorkspace = async (req, res) => {
       }
     });
   } catch (error) {
+    console.error('[getReconciliationWorkspace] 500 Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
 
 export const saveReconciliation = async (req, res) => {
   try {
+    if (typeof BankReconciliation?.create !== 'function') {
+      return res.status(500).json({
+        success: false,
+        message: 'BankReconciliation model is not properly exported.'
+      });
+    }
+
     const {
       accountId,
       statementDate,
@@ -215,7 +281,8 @@ export const saveReconciliation = async (req, res) => {
       notes = ''
     } = req.body;
 
-    if (!mongoose.Types.ObjectId.isValid(accountId)) {
+    const objId = toObjectId(accountId);
+    if (!objId) {
       return res.status(400).json({ success: false, message: 'Valid accountId is required.' });
     }
 
@@ -224,7 +291,7 @@ export const saveReconciliation = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid statementBalance is required.' });
     }
 
-    const { bookBalance, items } = await computeAccountLedgerItems(accountId);
+    const { bookBalance, items } = await computeAccountLedgerItems(objId);
     const selectedSet = new Set(Array.isArray(clearedItemKeys) ? clearedItemKeys : []);
 
     const clearedItems = items
@@ -252,7 +319,7 @@ export const saveReconciliation = async (req, res) => {
     }
 
     const record = await BankReconciliation.create({
-      accountId,
+      accountId: objId,
       statementDate: statementDate ? new Date(statementDate) : new Date(),
       statementBalance: stmtBal,
       bookBalance,
@@ -269,6 +336,13 @@ export const saveReconciliation = async (req, res) => {
       data: record
     });
   } catch (error) {
+    console.error('[saveReconciliation] 500 Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
+};
+
+export default {
+  getBankAccountsSummary,
+  getReconciliationWorkspace,
+  saveReconciliation
 };

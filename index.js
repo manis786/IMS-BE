@@ -20,6 +20,7 @@ import expensesRoutes from './routes/expenses.routes.js';
 import operationsReportsRoutes from './routes/operationsReports.routes.js';
 import { securityHeaders } from './middleware/security.middleware.js';
 import bankReconciliationRoutes from './routes/bankReconciliation.routes.js';
+import employeeRoutes from './routes/employee.routes.js';
 
 const app = express();
 
@@ -46,6 +47,7 @@ app.use('/api', async (req, res, next) => {
 app.use('/api/products', productRoutes);
 app.use('/api/bank-reconciliation', bankReconciliationRoutes);
 app.use('/api/categories', categoryRoutes);
+app.use('/api/employees', employeeRoutes);
 app.use('/api/suppliers', suppliersRoutes);
 app.use('/api/purchases', purchaseroutes);
 app.use('/api/transactions', transactionsRoutes);
