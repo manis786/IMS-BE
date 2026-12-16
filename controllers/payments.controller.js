@@ -51,6 +51,24 @@ export const receiveCustomerPayment = async (req, res) => {
       });
     }
 
+    if (Number(collectionAccount.level) !== 4 || collectionAccount.isGroup === true) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({
+        success: false,
+        message: `Payment account "${collectionAccount.code} - ${collectionAccount.name}" must be a Level 4 posting account.`
+      });
+    }
+
+    if (Number(receivableAccount.level) !== 4 || receivableAccount.isGroup === true) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({
+        success: false,
+        message: `Receivable account "${receivableAccount.code} - ${receivableAccount.name}" must be a Level 4 posting account.`
+      });
+    }
+
     const unpaidInvoices = await Sale.find({
       customer: customerId,
       status: { $nin: ['void', 'cancelled', 'rejected'] },
@@ -189,6 +207,24 @@ export const paySupplierBill = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'Accounting Error: Mapped payment account or Accounts Payable account is missing in Chart of Accounts!'
+      });
+    }
+
+    if (Number(payoutAccount.level) !== 4 || payoutAccount.isGroup === true) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({
+        success: false,
+        message: `Payment account "${payoutAccount.code} - ${payoutAccount.name}" must be a Level 4 posting account.`
+      });
+    }
+
+    if (Number(payableAccount.level) !== 4 || payableAccount.isGroup === true) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({
+        success: false,
+        message: `Payable account "${payableAccount.code} - ${payableAccount.name}" must be a Level 4 posting account.`
       });
     }
 

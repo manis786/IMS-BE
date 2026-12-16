@@ -99,6 +99,7 @@ export const createVoucher = async (req, res) => {
 
     let totalDebit = 0;
     let totalCredit = 0;
+    const accountDocsMap = new Map();
 
     for (const item of items) {
       if (!item.account || !mongoose.Types.ObjectId.isValid(item.account)) {
@@ -113,6 +114,23 @@ export const createVoucher = async (req, res) => {
         session.endSession();
         return res.status(400).json({ success: false, message: 'Voucher debit and credit amounts cannot be negative.' });
       }
+
+      const accDoc = await Account.findById(item.account).session(session).lean();
+      if (!accDoc) {
+        await session.abortTransaction();
+        session.endSession();
+        return res.status(404).json({ success: false, message: 'Referenced account not found in Chart of Accounts.' });
+      }
+      if (Number(accDoc.level) !== 4 || accDoc.isGroup === true) {
+        await session.abortTransaction();
+        session.endSession();
+        return res.status(400).json({
+          success: false,
+          message: `Posting restricted to Level 4 accounts only. "${accDoc.code} - ${accDoc.name}" is Level ${accDoc.level}.`
+        });
+      }
+
+      accountDocsMap.set(String(accDoc._id), accDoc);
       totalDebit += d;
       totalCredit += c;
     }
@@ -163,7 +181,7 @@ export const createVoucher = async (req, res) => {
       const netMovement = debitVal - creditVal;
       if (netMovement === 0) continue;
 
-      const accDoc = await Account.findById(item.account).session(session).lean();
+      const accDoc = accountDocsMap.get(String(item.account));
       if (!accDoc) continue;
 
       const inferred = inferBucketFromAccount(accDoc);

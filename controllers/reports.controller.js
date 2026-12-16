@@ -33,19 +33,19 @@ export const getTrialBalance = async (req, res) => {
       pipeline.push({ $match: dateMatch });
     }
     pipeline.push(
-      { $unwind: "$lines" },
+      { $unwind: '$lines' },
       {
         $group: {
-          _id: "$lines.accountId",
-          totalDebit: { $sum: "$lines.debit" },
-          totalCredit: { $sum: "$lines.credit" }
+          _id: '$lines.accountId',
+          totalDebit: { $sum: '$lines.debit' },
+          totalCredit: { $sum: '$lines.credit' }
         }
       }
     );
     const balances = await JournalEntry.aggregate(pipeline);
 
     const balanceMap = {};
-    balances.forEach(b => {
+    balances.forEach((b) => {
       if (b._id) {
         balanceMap[b._id.toString()] = {
           debit: Number(b.totalDebit || 0),
@@ -56,10 +56,10 @@ export const getTrialBalance = async (req, res) => {
 
     // 3. Build Account Map with initial balances
     const accountMap = {};
-    accounts.forEach(acc => {
+    accounts.forEach((acc) => {
       const idStr = acc._id.toString();
       const b = balanceMap[idStr] || { debit: 0, credit: 0 };
-      const parentIdStr = (acc.parent || acc.parentId) ? (acc.parent || acc.parentId).toString() : null;
+      const parentIdStr = acc.parent || acc.parentId ? (acc.parent || acc.parentId).toString() : null;
 
       accountMap[idStr] = {
         _id: idStr,
@@ -67,6 +67,7 @@ export const getTrialBalance = async (req, res) => {
         name: acc.name || '',
         type: acc.type || '',
         level: Number(acc.level || 1),
+        isGroup: Boolean(acc.isGroup),
         parentId: parentIdStr,
         debit: b.debit,
         credit: b.credit,
@@ -76,10 +77,10 @@ export const getTrialBalance = async (req, res) => {
 
     // 4. Build Strict Tree Hierarchy matching Chart of Accounts
     const tree = [];
-    accounts.forEach(acc => {
+    accounts.forEach((acc) => {
       const idStr = acc._id.toString();
       const node = accountMap[idStr];
-      const parentIdStr = (acc.parent || acc.parentId) ? (acc.parent || acc.parentId).toString() : null;
+      const parentIdStr = acc.parent || acc.parentId ? (acc.parent || acc.parentId).toString() : null;
 
       if (parentIdStr && accountMap[parentIdStr]) {
         accountMap[parentIdStr].children.push(node);
@@ -88,7 +89,7 @@ export const getTrialBalance = async (req, res) => {
       }
     });
 
-    // 5. Recursive Bottom-Up Rollup (Level 3 -> Level 2 -> Level 1)
+    // 5. Recursive Bottom-Up Rollup (Level 4 -> Level 3 -> Level 2 -> Level 1)
     const calculateSubtreeTotals = (node) => {
       let currentDebit = Number(node.debit || 0);
       let currentCredit = Number(node.credit || 0);
@@ -97,7 +98,7 @@ export const getTrialBalance = async (req, res) => {
         let childrenDebitSum = 0;
         let childrenCreditSum = 0;
 
-        node.children.forEach(child => {
+        node.children.forEach((child) => {
           const childTotals = calculateSubtreeTotals(child);
           childrenDebitSum += childTotals.debit;
           childrenCreditSum += childTotals.credit;
@@ -116,7 +117,7 @@ export const getTrialBalance = async (req, res) => {
     let grandTotalDebit = 0;
     let grandTotalCredit = 0;
 
-    tree.forEach(rootNode => {
+    tree.forEach((rootNode) => {
       const rootTotals = calculateSubtreeTotals(rootNode);
       grandTotalDebit += rootTotals.debit;
       grandTotalCredit += rootTotals.credit;
@@ -126,43 +127,42 @@ export const getTrialBalance = async (req, res) => {
     const flattenReport = (nodes, depth = 0) => {
       let reportRows = [];
 
-      nodes.forEach(node => {
+      nodes.forEach((node) => {
         const hasChildren = node.children && node.children.length > 0;
 
         if (hideZero && Number(node.debit || 0) === 0 && Number(node.credit || 0) === 0) {
           return;
         }
 
-        // Header / Folder Row (e.g. Assets, Inventory)
         reportRows.push({
           _id: node._id,
           parentId: node.parentId,
           code: node.code,
           name: node.name,
-          debit: hasChildren ? null : node.debit, // Headers don't show direct debit to avoid duplication
+          debit: hasChildren ? null : node.debit,
           credit: hasChildren ? null : node.credit,
-          depth: depth,
+          depth,
           level: node.level,
-          hasChildren: hasChildren,
+          isGroup: node.isGroup,
+          hasChildren,
           rowType: hasChildren ? 'HEADER' : 'ACCOUNT'
         });
 
-        // If it has children, process children first, then push the SUBTOTAL row
         if (hasChildren) {
           const childRows = flattenReport(node.children, depth + 1);
           reportRows = reportRows.concat(childRows);
 
-          // Subtotal Row injected right after its children group
           reportRows.push({
             _id: `subtotal-${node._id}`,
             parentId: node.parentId,
             headerId: node._id,
             code: '',
             name: `Total ${node.name}`,
-            debit: node.debit,    // Accumulated Rollup Sum
-            credit: node.credit,  // Accumulated Rollup Sum
-            depth: depth,
+            debit: node.debit,
+            credit: node.credit,
+            depth,
             level: node.level,
+            isGroup: node.isGroup,
             hasChildren: false,
             rowType: 'SUBTOTAL'
           });
@@ -174,7 +174,6 @@ export const getTrialBalance = async (req, res) => {
 
     const finalRows = flattenReport(tree);
 
-    // Preserve ledger accuracy if any journal lines reference deleted/unmapped accounts
     let unmappedDebit = 0;
     let unmappedCredit = 0;
     for (const [accId, bal] of Object.entries(balanceMap)) {
@@ -195,6 +194,7 @@ export const getTrialBalance = async (req, res) => {
         credit: unmappedCredit,
         depth: 0,
         level: 1,
+        isGroup: false,
         hasChildren: false,
         rowType: 'ACCOUNT'
       });
@@ -211,9 +211,8 @@ export const getTrialBalance = async (req, res) => {
         }
       }
     });
-
   } catch (error) {
-    console.error("Trial Balance Error:", error);
+    console.error('Trial Balance Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };

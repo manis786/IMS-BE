@@ -10,6 +10,18 @@ import { parsePagination, buildPaginationMeta } from '../libs/pagination.js';
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 
+const assertPostingAccount = (account, label) => {
+  if (!account) {
+    throw new Error(`${label} account is missing in Chart of Accounts!`);
+  }
+  if (Number(account.level) !== 4 || account.isGroup === true) {
+    throw new Error(
+      `${label} account "${account.code} - ${account.name}" must be a Level 4 posting account.`
+    );
+  }
+  return account;
+};
+
 const buildSaleJournalLines = async ({
   settlementAccountId,
   revenueAccountId,
@@ -31,26 +43,26 @@ const buildSaleJournalLines = async ({
   ];
 
   if (taxVal > 0) {
-    const taxAccount = await resolveAccountByRole('TAX', session);
-    if (!taxAccount) {
-      throw new Error('Sales Tax Payable account is missing in Chart of Accounts!');
-    }
+    const taxAccount = assertPostingAccount(
+      await resolveAccountByRole('TAX', session),
+      'Sales Tax Payable'
+    );
     lines.push({ accountId: taxAccount._id, debit: 0, credit: taxVal });
   }
 
   if (deliveryVal > 0) {
-    const deliveryAccount = await resolveAccountByRole('DELIVERY', session);
-    if (!deliveryAccount) {
-      throw new Error('Delivery Fees account is missing in Chart of Accounts!');
-    }
+    const deliveryAccount = assertPostingAccount(
+      await resolveAccountByRole('DELIVERY', session),
+      'Delivery Fees'
+    );
     lines.push({ accountId: deliveryAccount._id, debit: 0, credit: deliveryVal });
   }
 
   if (discountVal > 0) {
-    const discountAccount = await resolveAccountByRole('DISCOUNT', session);
-    if (!discountAccount) {
-      throw new Error('Sales Discounts account is missing in Chart of Accounts!');
-    }
+    const discountAccount = assertPostingAccount(
+      await resolveAccountByRole('DISCOUNT', session),
+      'Sales Discounts'
+    );
     lines.push({ accountId: discountAccount._id, debit: discountVal, credit: 0 });
   }
 
@@ -79,14 +91,22 @@ export const postCreditSaleLedgerIfMissing = async (saleDoc, session) => {
     if (prod) totalCOGS += Number(prod.costPrice || 0) * Number(trans.quantity || 0);
   }
 
-  const receivableAccount = await resolveAccountByRole('RECEIVABLE', session);
-  const revenueAccount = await resolveAccountByRole('REVENUE', session);
-  const cogsAccount = await resolveAccountByRole('COGS', session);
-  const inventoryAccount = await resolveAccountByRole('INVENTORY', session);
-
-  if (!receivableAccount || !revenueAccount || !cogsAccount || !inventoryAccount) {
-    throw new Error('Essential accounting accounts (Receivable, Revenue, COGS, Inventory) are missing in Chart of Accounts!');
-  }
+  const receivableAccount = assertPostingAccount(
+    await resolveAccountByRole('RECEIVABLE', session),
+    'Accounts Receivable'
+  );
+  const revenueAccount = assertPostingAccount(
+    await resolveAccountByRole('REVENUE', session),
+    'Revenue'
+  );
+  const cogsAccount = assertPostingAccount(
+    await resolveAccountByRole('COGS', session),
+    'COGS'
+  );
+  const inventoryAccount = assertPostingAccount(
+    await resolveAccountByRole('INVENTORY', session),
+    'Inventory'
+  );
 
   const subTotalVal = Number(saleDoc.subTotal || 0);
   const taxVal = Number(saleDoc.tax || 0);
@@ -170,7 +190,6 @@ export const createSale = async (req, res) => {
       }
     }
 
-    // Resolve payment method & mapped COA account dynamically (no hardcoded account numbers)
     const {
       account: mappedPaymentAccount,
       paymentMethod: normalizedMethod,
@@ -180,12 +199,10 @@ export const createSale = async (req, res) => {
     const receivableAccount = await resolveAccountByRole('RECEIVABLE', session);
     const isCredit = paymentBucket === 'CREDIT';
 
-    if (isCredit && !receivableAccount) {
-      throw new Error('Accounts Receivable account is missing in Chart of Accounts!');
-    }
-
-    if (!isCredit && !mappedPaymentAccount) {
-      throw new Error(`Mapped COA account not found for payment method "${normalizedMethod}"!`);
+    if (isCredit) {
+      assertPostingAccount(receivableAccount, 'Accounts Receivable');
+    } else {
+      assertPostingAccount(mappedPaymentAccount, `Payment (${normalizedMethod})`);
     }
 
     const settlementAccount = isCredit ? receivableAccount : mappedPaymentAccount;
@@ -267,15 +284,19 @@ export const createSale = async (req, res) => {
       }, { session });
     }
 
-    // Immediate double-entry posting for non-credit sales into the mapped payment account
     if (!isCredit) {
-      const revenueAccount = await resolveAccountByRole('REVENUE', session);
-      const cogsAccount = await resolveAccountByRole('COGS', session);
-      const inventoryAccount = await resolveAccountByRole('INVENTORY', session);
-
-      if (!revenueAccount || !cogsAccount || !inventoryAccount) {
-        throw new Error('Essential accounting accounts (Revenue, COGS, Inventory) are missing in Chart of Accounts!');
-      }
+      const revenueAccount = assertPostingAccount(
+        await resolveAccountByRole('REVENUE', session),
+        'Revenue'
+      );
+      const cogsAccount = assertPostingAccount(
+        await resolveAccountByRole('COGS', session),
+        'COGS'
+      );
+      const inventoryAccount = assertPostingAccount(
+        await resolveAccountByRole('INVENTORY', session),
+        'Inventory'
+      );
 
       const journalLines = await buildSaleJournalLines({
         settlementAccountId: settlementAccount._id,
@@ -480,6 +501,7 @@ export const getUnpaidSalesByCustomer = async (req, res) => {
     return res.status(500).json({ error: 'Failed to fetch unpaid invoices: ' + err.message });
   }
 };
+
 export const deleteSale = async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -500,7 +522,6 @@ export const deleteSale = async (req, res) => {
       return res.status(404).json({ message: 'Sale invoice nahi mili!' });
     }
 
-    // 1. Restore product stock from SALE transactions
     const saleTxns = await Transaction.find({ saleId: sale._id, type: 'SALE' }).session(session);
     for (const txn of saleTxns) {
       if (txn.product && Number(txn.quantity || 0) > 0) {
@@ -512,7 +533,6 @@ export const deleteSale = async (req, res) => {
       }
     }
 
-    // 2. Revert unpaid customer credit balance if applicable
     const remainingDue = Number(sale.remainingAmount || 0);
     if (sale.customer && remainingDue > 0) {
       await Customer.findByIdAndUpdate(
@@ -522,11 +542,9 @@ export const deleteSale = async (req, res) => {
       );
     }
 
-    // 3. Delete linked Transactions & JournalEntries
     await Transaction.deleteMany({ saleId: sale._id }).session(session);
     await JournalEntry.deleteMany({ referenceId: sale._id }).session(session);
 
-    // 4. Delete Sale record
     await Sale.findByIdAndDelete(sale._id).session(session);
 
     await session.commitTransaction();

@@ -1,9 +1,5 @@
 import Account from '../models/accounts.model.js';
 
-/**
- * Optional ENV override example (JSON string in .env):
- * PAYMENT_METHOD_MAP='{"EasyPaisa":"EasyPaisa Account","JazzCash":"JazzCash Account","Card":"POS Card Receivable","Bank":"Bank Account"}'
- */
 const parseEnvMap = () => {
   try {
     if (!process.env.PAYMENT_METHOD_MAP) return {};
@@ -41,13 +37,14 @@ const normalizeMethod = (method) => {
 
 const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/**
- * Resolves the COA Account document for a given paymentMethod without hardcoding account codes.
- * Priority:
- * 1. Explicit mapped account name / code / id (from caller override or PAYMENT_METHOD_MAP env)
- * 2. Exact / case-insensitive match by Account name or code in COA
- * 3. Smart fallback by payment bucket (Cash -> Cash in Hand, Bank/Mobile -> Bank/Savings, Card -> Card/Receivable, Credit -> Accounts Receivable)
- */
+const findLevel4Account = async (filter, session = null) => {
+  const query = Account.findOne({
+    $and: [filter, { level: 4, isGroup: false }]
+  });
+  if (session) query.session(session);
+  return query.lean();
+};
+
 export const resolvePaymentAccount = async (
   paymentMethod,
   { session = null, explicitTarget = null } = {}
@@ -57,7 +54,6 @@ export const resolvePaymentAccount = async (
 
   const candidates = [];
 
-  // 1. Caller override or ENV mapping for exact method or normalized method
   const mappedTarget =
     explicitTarget ||
     envMap[paymentMethod] ||
@@ -68,38 +64,37 @@ export const resolvePaymentAccount = async (
     candidates.push(String(mappedTarget).trim());
   }
 
-  // 2. Method name itself (e.g., "EasyPaisa", "JazzCash", "Card", "Bank", "Mobile", "Cash")
   if (paymentMethod) candidates.push(String(paymentMethod).trim());
   if (normalized && normalized !== paymentMethod) candidates.push(normalized);
 
   for (const target of candidates) {
     if (!target) continue;
 
-    // Match by code or case-insensitive name (prefer non-group leaf accounts when possible)
-    const query = Account.findOne({
-      $or: [
-        { code: target },
-        { name: { $regex: new RegExp(`^${escapeRegex(target)}$`, 'i') } }
-      ]
-    }).sort({ isGroup: 1 });
+    const exactMatched = await findLevel4Account(
+      {
+        $or: [
+          { code: target },
+          { name: { $regex: new RegExp(`^${escapeRegex(target)}$`, 'i') } }
+        ]
+      },
+      session
+    );
 
-    if (session) query.session(session);
-    const matched = await query.lean();
-    if (matched) {
+    if (exactMatched) {
       return {
-        account: matched,
+        account: exactMatched,
         paymentMethod: normalized,
         bucket
       };
     }
 
-    // Partial match if exact name didn't match (e.g., "EasyPaisa" matches "EasyPaisa Wallet")
-    const partialQuery = Account.findOne({
-      name: { $regex: new RegExp(escapeRegex(target), 'i') },
-      isGroup: false
-    });
-    if (session) partialQuery.session(session);
-    const partialMatched = await partialQuery.lean();
+    const partialMatched = await findLevel4Account(
+      {
+        name: { $regex: new RegExp(escapeRegex(target), 'i') }
+      },
+      session
+    );
+
     if (partialMatched) {
       return {
         account: partialMatched,
@@ -109,26 +104,22 @@ export const resolvePaymentAccount = async (
     }
   }
 
-  // 3. Bucket fallback in COA
   let fallbackFilter = null;
   if (bucket === 'CASH') {
     fallbackFilter = {
       $or: [
         { name: { $regex: /cash in hand/i } },
-        { name: { $regex: /\bcash\b/i }, type: 'Asset', isGroup: false }
+        { name: { $regex: /\bcash\b/i }, type: 'Asset' }
       ]
     };
   } else if (bucket === 'BANK') {
     fallbackFilter = {
-      $or: [
-        { name: { $regex: /bank|wallet|easypaisa|jazzcash|savings/i }, isGroup: false },
-        { name: { $regex: /bank accounts/i } }
-      ]
+      name: { $regex: /bank|wallet|easypaisa|jazzcash|savings/i }
     };
   } else if (bucket === 'CARD') {
     fallbackFilter = {
       $or: [
-        { name: { $regex: /card|pos/i }, isGroup: false },
+        { name: { $regex: /card|pos/i } },
         { name: { $regex: /accounts receivable/i } }
       ]
     };
@@ -139,9 +130,7 @@ export const resolvePaymentAccount = async (
   }
 
   if (fallbackFilter) {
-    const fbQuery = Account.findOne(fallbackFilter).sort({ isGroup: 1 });
-    if (session) fbQuery.session(session);
-    const fbAccount = await fbQuery.lean();
+    const fbAccount = await findLevel4Account(fallbackFilter, session);
     if (fbAccount) {
       return {
         account: fbAccount,
@@ -158,49 +147,43 @@ export const resolvePaymentAccount = async (
   };
 };
 
-/**
- * Helper to find COA accounts by logical role (Revenue, COGS, Inventory, Tax, Delivery, Discount, Receivable, Payable)
- * using name/type first so it stays flexible with your COA.
- */
 export const resolveAccountByRole = async (role, session = null) => {
   const roleFilters = {
     REVENUE: [
-      { name: { $regex: /merchandise sales/i }, isGroup: false },
-      { type: 'Revenue', isGroup: false }
+      { name: { $regex: /merchandise sales/i } },
+      { type: 'Revenue' }
     ],
     COGS: [
-      { name: { $regex: /cost of goods sold/i }, isGroup: false },
-      { type: 'Expense', isGroup: false }
+      { name: { $regex: /cost of goods sold/i } },
+      { type: 'Expense' }
     ],
     INVENTORY: [
-      { name: { $regex: /inventory assets/i }, isGroup: false },
-      { name: { $regex: /inventory/i }, type: 'Asset', isGroup: false }
+      { name: { $regex: /inventory assets/i } },
+      { name: { $regex: /inventory/i }, type: 'Asset' }
     ],
     TAX: [
-      { name: { $regex: /sales tax payable/i }, isGroup: false },
-      { name: { $regex: /tax payable/i }, isGroup: false }
+      { name: { $regex: /sales tax payable/i } },
+      { name: { $regex: /tax payable/i } }
     ],
     DELIVERY: [
-      { name: { $regex: /delivery fees/i }, isGroup: false },
-      { name: { $regex: /delivery/i }, type: 'Revenue', isGroup: false }
+      { name: { $regex: /delivery fees/i } },
+      { name: { $regex: /delivery/i }, type: 'Revenue' }
     ],
     DISCOUNT: [
-      { name: { $regex: /sales discounts/i }, isGroup: false },
-      { name: { $regex: /discount/i }, type: 'Revenue', isGroup: false }
+      { name: { $regex: /sales discounts/i } },
+      { name: { $regex: /discount/i }, type: 'Revenue' }
     ],
     RECEIVABLE: [
-      { name: { $regex: /accounts receivable/i }, isGroup: false }
+      { name: { $regex: /accounts receivable/i } }
     ],
     PAYABLE: [
-      { name: { $regex: /accounts payable/i }, isGroup: false }
+      { name: { $regex: /accounts payable/i } }
     ]
   };
 
   const filters = roleFilters[role] || [];
   for (const filter of filters) {
-    const q = Account.findOne(filter);
-    if (session) q.session(session);
-    const acc = await q.lean();
+    const acc = await findLevel4Account(filter, session);
     if (acc) return acc;
   }
   return null;

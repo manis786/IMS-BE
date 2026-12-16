@@ -1,8 +1,8 @@
 import express from 'express';
-import { 
-  getChartOfAccounts, 
-  createAccount, 
-  updateAccount, 
+import {
+  getChartOfAccounts,
+  createAccount,
+  updateAccount,
   seedSystemAccounts,
   getParentGroups,
   deleteAccount,
@@ -22,11 +22,17 @@ router.post('/add', authorizeRoles('ADMIN', 'MANAGER'), createAccount);
 
 // 3. PUT: Existing Account ko Edit karna
 router.put('/update/:id', authorizeRoles('ADMIN', 'MANAGER'), updateAccount);
+
 // Delete Account
 router.delete('/delete/:id', authorizeRoles('ADMIN', 'MANAGER'), deleteAccount);
+
 // Parent Group Accounts Route
 router.get('/parent-groups', getParentGroups);
+
 // Seed System Accounts
 router.post('/seed', authorizeRoles('ADMIN'), seedSystemAccounts);
+
+// Posting Accounts (Level 4 Leaf Accounts)
 router.get('/posting-accounts', getPostingAccounts);
+
 export default router;

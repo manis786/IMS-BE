@@ -4,14 +4,13 @@ import Transaction from '../models/transactions.model.js';
 import Purchase from '../models/purchases.model.js';
 import { sendResponse } from '../libs/responseHandler.js';
 
-// 1. Get All Products
 export const getAllProducts = async (req, res) => {
   try {
     const products = await Product.aggregate([
       {
         $lookup: {
-          from: 'categories', // Tumhare MongoDB mein collection ka naam
-          localField: 'category', 
+          from: 'categories',
+          localField: 'category',
           foreignField: '_id',
           as: 'categoryInfo'
         }
@@ -26,34 +25,34 @@ export const getAllProducts = async (req, res) => {
       },
       {
         $project: {
-          name: 1, 
-          id: 1, 
-          brand: { $ifNull: ["$brand", ""] },
-          barcode: { $ifNull: ["$barcode", ""] },
-          minStock: { $ifNull: ["$minStock", 10] },
-          costPrice: 1, 
+          name: 1,
+          id: 1,
+          brand: { $ifNull: ['$brand', ''] },
+          barcode: { $ifNull: ['$barcode', ''] },
+          minStock: { $ifNull: ['$minStock', 10] },
+          costPrice: 1,
           salePrice: 1,
           category: 1,
-          categoryInfo: { $arrayElemAt: ["$categoryInfo", 0] },
-          status: { $ifNull: ["$status", "active"] },
+          categoryInfo: { $arrayElemAt: ['$categoryInfo', 0] },
+          status: { $ifNull: ['$status', 'active'] },
           createdAt: 1,
           stock: {
             $reduce: {
-              input: "$stockData",
+              input: '$stockData',
               initialValue: 0,
               in: {
                 $add: [
-                  "$$value",
+                  '$$value',
                   {
                     $switch: {
                       branches: [
                         {
-                          case: { $in: ["$$this.type", ["PURCHASE", "RETURN", "ADJUSTMENT"]] },
-                          then: { $ifNull: ["$$this.quantity", 0] }
+                          case: { $in: ['$$this.type', ['PURCHASE', 'RETURN', 'ADJUSTMENT']] },
+                          then: { $ifNull: ['$$this.quantity', 0] }
                         },
                         {
-                          case: { $in: ["$$this.type", ["SALE", "WASTAGE"]] },
-                          then: { $multiply: [{ $ifNull: ["$$this.quantity", 0] }, -1] }
+                          case: { $in: ['$$this.type', ['SALE', 'WASTAGE']] },
+                          then: { $multiply: [{ $ifNull: ['$$this.quantity', 0] }, -1] }
                         }
                       ],
                       default: 0
@@ -72,7 +71,6 @@ export const getAllProducts = async (req, res) => {
   }
 };
 
-// 2. Create Product
 export const createProduct = async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -90,7 +88,7 @@ export const createProduct = async (req, res) => {
     ) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(400).json({ success: false, message: "Required fields missing" });
+      return res.status(400).json({ success: false, message: 'Required fields missing' });
     }
 
     const numCost = Number(costPrice);
@@ -100,7 +98,7 @@ export const createProduct = async (req, res) => {
     if (Number.isNaN(numCost) || numCost < 0 || Number.isNaN(numSale) || numSale < 0) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(400).json({ success: false, message: "Valid non-negative prices are required" });
+      return res.status(400).json({ success: false, message: 'Valid non-negative prices are required' });
     }
 
     const payload = {
@@ -140,16 +138,14 @@ export const createProduct = async (req, res) => {
   } catch (error) {
     await session.abortTransaction();
     session.endSession();
-    console.error("Mongoose Save Error:", error);
+    console.error('Mongoose Save Error:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// 3. Update Product
-// Backend Controller mein
 export const updateProduct = async (req, res) => {
   try {
-    const { id } = req.params; // Yahan MongoDB ki '_id' aa rahi hai
+    const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendResponse(res, 400, false, 'Invalid product ID format');
     }
@@ -176,11 +172,9 @@ export const updateProduct = async (req, res) => {
   }
 };
 
-// 4. Delete Product
-// Backend Controller mein
 export const deleteProduct = async (req, res) => {
   try {
-    const { id } = req.params; // Yeh MongoDB ki '_id' hai
+    const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return sendResponse(res, 400, false, 'Invalid product ID format');
     }
@@ -198,7 +192,7 @@ export const deleteProduct = async (req, res) => {
       );
     }
 
-    const deleted = await Product.findByIdAndDelete(id); // ID se delete karein
+    const deleted = await Product.findByIdAndDelete(id);
 
     if (!deleted) {
       return sendResponse(res, 404, false, 'Product not found');

@@ -8,9 +8,18 @@ import { postToLedger } from '../libs/journalHelper.js';
 import { resolveAccountByRole } from '../libs/paymentAccountResolver.js';
 import { parsePagination, buildPaginationMeta } from '../libs/pagination.js';
 
-// =========================================================================
-// 1. ADD PURCHASE (Only Draft/Pending Order Create)
-// =========================================================================
+const assertPostingAccount = (account, label) => {
+  if (!account) {
+    throw new Error(`Accounting Error: ${label} account is missing in Chart of Accounts!`);
+  }
+  if (Number(account.level) !== 4 || account.isGroup === true) {
+    throw new Error(
+      `${label} account "${account.code} - ${account.name}" must be a Level 4 posting account.`
+    );
+  }
+  return account;
+};
+
 export const addPurchase = async (req, res) => {
   try {
     const { supplier, items, totalAmount } = req.body;
@@ -38,7 +47,6 @@ export const addPurchase = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid totalAmount is required' });
     }
 
-    // Status default 'Pending' hi rahega (No Stock In, No Ledger Entry)
     const newPurchase = await Purchase.create({
       supplier,
       items,
@@ -49,19 +57,16 @@ export const addPurchase = async (req, res) => {
       createdBy: req.user?._id || null
     });
 
-    res.status(201).json({ 
-      success: true, 
-      message: "Purchase order created as Pending", 
-      data: newPurchase 
+    res.status(201).json({
+      success: true,
+      message: 'Purchase order created as Pending',
+      data: newPurchase
     });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
   }
 };
 
-// =========================================================================
-// 2. GET ALL PURCHASES
-// =========================================================================
 export const getPurchases = async (req, res) => {
   try {
     const { enabled, page, limit, skip } = parsePagination(req.query);
@@ -93,9 +98,6 @@ export const getPurchases = async (req, res) => {
   }
 };
 
-// =========================================================================
-// 3. RECEIVE & APPROVE PURCHASE (Purchase Manager Se Trigger Hoga)
-// =========================================================================
 export const receivePurchase = async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -105,38 +107,34 @@ export const receivePurchase = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(400).json({ success: false, message: "Invalid Purchase Order ID" });
+      return res.status(400).json({ success: false, message: 'Invalid Purchase Order ID' });
     }
 
-    // A. PO Fetch Check
     const purchase = await Purchase.findById(id).session(session);
     if (!purchase) {
       await session.abortTransaction();
       session.endSession();
-      return res.status(404).json({ success: false, message: "Purchase Order nahi mila" });
+      return res.status(404).json({ success: false, message: 'Purchase Order nahi mila' });
     }
 
     if (purchase.status === 'Approved' || purchase.status === 'Received') {
       await session.abortTransaction();
       session.endSession();
-      return res.status(400).json({ success: false, message: "Yeh PO pehle se Approve ho chuka hai" });
+      return res.status(400).json({ success: false, message: 'Yeh PO pehle se Approve ho chuka hai' });
     }
 
-    // B. Status set to 'Approved'
     purchase.status = 'Approved';
     if (req.user?._id) {
       purchase.approvedBy = req.user._id;
     }
     await purchase.save({ session });
 
-    // C. Supplier Balance & Order Count Update (Liability)
     await Supplier.findByIdAndUpdate(
       purchase.supplier,
       { $inc: { balance: purchase.totalAmount, totalOrders: 1 } },
       { session }
     );
 
-    // D. Stock In & Operational Transaction Logs
     for (const item of purchase.items) {
       const pId = item.product;
       const qty = Number(item.quantity);
@@ -160,7 +158,6 @@ export const receivePurchase = async (req, res) => {
       );
     }
 
-    // E. Double-Entry Ledger Posting (resolve by role first, then fallback to configured codes)
     let inventoryAccount = await resolveAccountByRole('INVENTORY', session);
     let payableAccount = await resolveAccountByRole('PAYABLE', session);
 
@@ -171,9 +168,8 @@ export const receivePurchase = async (req, res) => {
       payableAccount = await Account.findOne({ code: process.env.ACCOUNT_PAYABLE_CODE }).session(session);
     }
 
-    if (!inventoryAccount || !payableAccount) {
-      throw new Error('Accounting Error: Inventory or Accounts Payable account is missing in Chart of Accounts!');
-    }
+    assertPostingAccount(inventoryAccount, 'Inventory');
+    assertPostingAccount(payableAccount, 'Accounts Payable');
 
     const journalLines = [
       { accountId: inventoryAccount._id, debit: purchase.totalAmount, credit: 0 },
@@ -193,14 +189,13 @@ export const receivePurchase = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Purchase Approved! Stock In and Double Entry Posted Successfully.",
+      message: 'Purchase Approved! Stock In and Double Entry Posted Successfully.',
       data: purchase
     });
-
   } catch (error) {
     await session.abortTransaction();
     session.endSession();
-    console.error("Approve Purchase Error:", error);
+    console.error('Approve Purchase Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };

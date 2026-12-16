@@ -76,12 +76,14 @@ export const createExpense = async (req, res) => {
       let expenseAccount = await Account.findOne({
         name: { $regex: new RegExp(escapeRegex(category), 'i') },
         type: 'Expense',
+        level: 4,
         isGroup: false
       }).session(session);
 
       if (!expenseAccount) {
         expenseAccount = await Account.findOne({
           type: 'Expense',
+          level: 4,
           isGroup: false
         }).session(session);
       }

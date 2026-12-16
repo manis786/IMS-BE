@@ -1,32 +1,32 @@
-import express from "express"
-import connectDB from "./config/connectDB.js"
-import config from "./config/config.js"
-import cors from "cors"
-import productRoutes from "./routes/products.routes.js"
-import categoryRoutes from "./routes/categories.routes.js"
-import suppliersRoutes from "./routes/suppliers.routes.js"
-import purchaseroutes from "./routes/purchases.routes.js"
-import transactionsRoutes from "./routes/transactions.routes.js"
-import customerRoutes from "./routes/customer.routes.js"
-import salesRoutes from './routes/sales.routes.js'
-import authroutes from "./routes/auth.routes.js"
-import dashboardRoutes from "./routes/dashboard.routes.js"
-import aiRoutes from "./routes/ai.routes.js"
-import accountsRoutes from "./routes/accounts.routes.js"
+import express from "express";
+import connectDB from "./config/connectDB.js";
+import config from "./config/config.js";
+import cors from "cors";
+import productRoutes from "./routes/products.routes.js";
+import categoryRoutes from "./routes/categories.routes.js";
+import suppliersRoutes from "./routes/suppliers.routes.js";
+import purchaseroutes from "./routes/purchases.routes.js";
+import transactionsRoutes from "./routes/transactions.routes.js";
+import customerRoutes from "./routes/customer.routes.js";
+import salesRoutes from './routes/sales.routes.js';
+import authroutes from "./routes/auth.routes.js";
+import dashboardRoutes from "./routes/dashboard.routes.js";
+import aiRoutes from "./routes/ai.routes.js";
+import accountsRoutes from "./routes/accounts.routes.js";
 import reportsRoutes from './routes/reports.routes.js';
-import paymentRoutes from './routes/payments.routes.js'
+import paymentRoutes from './routes/payments.routes.js';
 import voucherRoutes from './routes/voucher.routes.js';
 import expensesRoutes from './routes/expenses.routes.js';
 import operationsReportsRoutes from './routes/operationsReports.routes.js';
 import { securityHeaders } from './middleware/security.middleware.js';
 import bankReconciliationRoutes from './routes/bankReconciliation.routes.js';
 
-const app = express()
+const app = express();
 
-app.disable('x-powered-by')
-app.use(securityHeaders)
-app.use(cors())
-app.use(express.json())
+app.disable('x-powered-by');
+app.use(securityHeaders);
+app.use(cors());
+app.use(express.json());
 
 // Ensure MongoDB connection is established before handling any /api request (serverless-safe)
 app.use('/api', async (req, res, next) => {
@@ -61,6 +61,7 @@ app.use('/api/payments', paymentRoutes);
 app.use('/api/vouchers', voucherRoutes);
 app.use('/api/expenses', expensesRoutes);
 app.use('/api/operations-reports', operationsReportsRoutes);
+
 // Root route
 app.get('/', (req, res) => {
     res.send('API is running successfully!');
@@ -85,8 +86,13 @@ app.use((err, req, res, next) => {
 const PORT = config.PORT || 5000;
 
 if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {
-    app.listen(PORT, () => {
+    app.listen(PORT, async () => {
         console.log(`Server Is UP and Running on PORT : ${PORT}`);
+        try {
+            await connectDB();
+        } catch (err) {
+            console.error('Startup Database connection failed:', err.message);
+        }
     });
 }
 
