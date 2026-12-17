@@ -4,6 +4,7 @@ import { getProfitAndLoss } from '../controllers/getProfitAndLoss.js';
 import { authenticate } from '../middleware/auth.middleware.js';
 import Account from '../models/accounts.model.js';
 import JournalEntry from '../models/journal.model.js';
+import { getBalanceSheet } from '../controllers/getBalanceSheet.js';
 
 const router = express.Router();
 
@@ -95,5 +96,8 @@ const getFinanceSummaryHandler = async (req, res) => {
 router.get('/trial-balance', getTrialBalance);
 router.get('/profitAndLoss', getProfitAndLoss);
 router.get('/finance-summary', getFinanceSummaryHandler);
+
+// GET /api/reports/balance-sheet
+router.get('/balance-sheet', getBalanceSheet);
 
 export default router;
