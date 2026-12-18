@@ -249,8 +249,8 @@ export const getReconciliationWorkspace = async (req, res) => {
     );
 
     const statementBalance = activeRecord ? Number(activeRecord.statementBalance) : bookBalance;
-    const unclearedChecks = Number(activeRecord?.unclearedChecks || 0);
-    const unpaidChecks = Number(activeRecord?.unpaidChecks || 0);
+    const unclearedChecks = 0;
+    const unpaidChecks = 0;
     const adjustedBankBalance = Number(
       (statementBalance + unclearedChecks - unpaidChecks).toFixed(2)
     );
