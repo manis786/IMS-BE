@@ -31,6 +31,21 @@ const bankReconciliationSchema = new mongoose.Schema(
       required: true,
       default: 0
     },
+    unclearedChecks: {
+      type: Number,
+      required: true,
+      default: 0
+    },
+    unpaidChecks: {
+      type: Number,
+      required: true,
+      default: 0
+    },
+    adjustedBankBalance: {
+      type: Number,
+      required: true,
+      default: 0
+    },
     bookBalance: {
       type: Number,
       required: true,

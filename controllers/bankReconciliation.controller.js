@@ -131,14 +131,11 @@ const computeAccountLedgerItems = async (accountId) => {
 
   items.sort((a, b) => new Date(b.date) - new Date(a.date));
 
-  console.log(`[BankRecon] Account ${accountIdStr}: journals=${journals.length}, txns=${txns.length}, items=${items.length}, bookBalance=${bookBalance.toFixed(2)}`);
-
   return {
     bookBalance: Number(bookBalance.toFixed(2)),
     items
   };
 };
-
 
 export const getBankAccountsSummary = async (req, res) => {
   try {
@@ -172,7 +169,16 @@ export const getBankAccountsSummary = async (req, res) => {
       const pendingCount = items.filter((it) => !clearedSet.has(it.itemKey)).length;
 
       const bankBalance = lastRec ? Number(lastRec.statementBalance) : bookBalance;
-      const diff = Number((bankBalance - bookBalance).toFixed(2));
+      const unclearedChecks = Number(lastRec?.unclearedChecks || 0);
+      const unpaidChecks = Number(lastRec?.unpaidChecks || 0);
+      const adjustedBankBalance = Number(
+        (bankBalance + unclearedChecks - unpaidChecks).toFixed(2)
+      );
+
+      const diff = lastRec
+        ? Number((bookBalance - adjustedBankBalance).toFixed(2))
+        : Number((bankBalance - bookBalance).toFixed(2));
+
       const isReconciled =
         lastRec?.status === 'Reconciled' && Math.abs(diff) <= 0.01 && pendingCount === 0;
 
@@ -183,6 +189,9 @@ export const getBankAccountsSummary = async (req, res) => {
         type: acc.type,
         bookBalance,
         bankBalance,
+        unclearedChecks,
+        unpaidChecks,
+        adjustedBankBalance,
         difference: diff,
         pendingCount,
         status: isReconciled ? 'Reconciled' : 'Not Reconciled',
@@ -240,7 +249,12 @@ export const getReconciliationWorkspace = async (req, res) => {
     );
 
     const statementBalance = activeRecord ? Number(activeRecord.statementBalance) : bookBalance;
-    const difference = Number((statementBalance - clearedBalance).toFixed(2));
+    const unclearedChecks = Number(activeRecord?.unclearedChecks || 0);
+    const unpaidChecks = Number(activeRecord?.unpaidChecks || 0);
+    const adjustedBankBalance = Number(
+      (statementBalance + unclearedChecks - unpaidChecks).toFixed(2)
+    );
+    const difference = Number((bookBalance - adjustedBankBalance).toFixed(2));
 
     return res.status(200).json({
       success: true,
@@ -248,6 +262,9 @@ export const getReconciliationWorkspace = async (req, res) => {
         account,
         bookBalance,
         statementBalance,
+        unclearedChecks,
+        unpaidChecks,
+        adjustedBankBalance,
         statementDate: activeRecord?.statementDate || new Date().toISOString().split('T')[0],
         clearedBalance,
         difference,
@@ -276,6 +293,8 @@ export const saveReconciliation = async (req, res) => {
       accountId,
       statementDate,
       statementBalance,
+      unclearedChecks = 0,
+      unpaidChecks = 0,
       clearedItemKeys = [],
       status = 'Draft',
       notes = ''
@@ -287,8 +306,14 @@ export const saveReconciliation = async (req, res) => {
     }
 
     const stmtBal = Number(statementBalance);
-    if (Number.isNaN(stmtBal)) {
-      return res.status(400).json({ success: false, message: 'Valid statementBalance is required.' });
+    const unclearedAmt = Number(unclearedChecks || 0);
+    const unpaidAmt = Number(unpaidChecks || 0);
+
+    if (Number.isNaN(stmtBal) || Number.isNaN(unclearedAmt) || Number.isNaN(unpaidAmt)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid statementBalance, unclearedChecks, and unpaidChecks are required.'
+      });
     }
 
     const { bookBalance, items } = await computeAccountLedgerItems(objId);
@@ -309,12 +334,13 @@ export const saveReconciliation = async (req, res) => {
     const clearedBalance = Number(
       clearedItems.reduce((sum, it) => sum + Number(it.amount || 0), 0).toFixed(2)
     );
-    const difference = Number((stmtBal - clearedBalance).toFixed(2));
+    const adjustedBankBalance = Number((stmtBal + unclearedAmt - unpaidAmt).toFixed(2));
+    const difference = Number((bookBalance - adjustedBankBalance).toFixed(2));
 
     if (status === 'Reconciled' && Math.abs(difference) > 0.01) {
       return res.status(400).json({
         success: false,
-        message: `Cannot mark as Reconciled while difference is ${difference}. Cleared balance must match Statement balance.`
+        message: `Cannot mark as Reconciled while difference is ${difference}. Book balance must match Adjusted Bank balance.`
       });
     }
 
@@ -322,6 +348,9 @@ export const saveReconciliation = async (req, res) => {
       accountId: objId,
       statementDate: statementDate ? new Date(statementDate) : new Date(),
       statementBalance: stmtBal,
+      unclearedChecks: unclearedAmt,
+      unpaidChecks: unpaidAmt,
+      adjustedBankBalance,
       bookBalance,
       clearedBalance,
       difference,
